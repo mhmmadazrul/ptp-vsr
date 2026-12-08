@@ -162,7 +162,7 @@ begin
   if (had_pred and NEW.predicted_last_lift_time is null) or (had_dep and NEW.actual_last_lift_time is null) then
     raise exception 'A saved phase cannot be cleared' using errcode = 'VSR02';
   end if;
-  if NEW.actual_last_lift_time is not null and NEW.predicted_last_lift_time is null then
+  if not had_dep and NEW.actual_last_lift_time is not null and NEW.predicted_last_lift_time is null then   -- old rows may already be like this
     raise exception 'Save the prediction before the departure' using errcode = 'VSR02';
   end if;
 
