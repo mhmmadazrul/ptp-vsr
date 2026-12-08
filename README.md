@@ -41,7 +41,9 @@ so the app stays on Apache-2.0 components only.
 | SRT compliance | SRT − 15 ≤ Actual Last Lift ≤ SRT | within window |
 
 Recommended SRT = predicted last lift rounded up to the next 15-minute mark.
-Poka-yoke: First Line ≤ RTW, and Last Line ≥ Actual Last Lift.
+Poka-yoke: First Line ≤ RTW, Last Line ≥ Actual Last Lift, and **each vessel reference can be used once** (open, completed or
+archived; capitals and spaces are ignored). Arrival asks for the reference first and locks the rest of the form if it is already used.
+The database refuses duplicates too, so two phones saving at the same moment can't both succeed.
 **Negative Quick Start = ABNORMAL.** A First Lift before RTW is allowed and saved as a negative value (e.g. −10 min),
 but classed `ABNORMAL` (Quick Start, and Total Idle once the call is completed). Abnormal calls are **excluded from the
 Quick Start and Total Idle dashboard scores and averages**; the dashboard states how many were excluded. Older rows with
@@ -52,6 +54,18 @@ a negative Quick Start are treated as abnormal automatically (`mark_abnormal_qui
 23:50 → 00:05 rolls to the next day. Tap a chip to choose Yesterday / Today / Tomorrow / any date. All calculations
 use the full date-time, and both the HH:mm columns and the `*_at` timestamp columns are saved.
 Older records without `*_at` values are placed on the date nearest their neighbouring times.
+
+## Home
+Vessels with a saved arrival and no departure yet, next to sail first. Hull colour = status: purple *Awaiting prediction*,
+amber *Awaiting departure*, red *Past SRT*. The containers on deck are decoration. Records left open for more than 48 hours
+(`STALE_HOURS`) leave Home and show in a Review notice. Countdowns refresh every minute, data every 5 minutes.
+
+## Teams (A / B / C)
+The database stamps the team from the employee ID when a phase is first saved, and never changes it afterwards. IDs not on the
+roster count as **No team**. Scores: Quick Start → arrival team, SRT → prediction team, Quick Sail and Total Idle → departure team.
+The roster lives in the `vsr_team_roster` table and is **not** in this public repository; the app can only ask for the team of one ID.
+To update it, upsert rows in the Supabase SQL Editor: `insert into vsr_team_roster (employee_id, team) values ('1234', 'A') on conflict (employee_id) do update set team = excluded.team;`
+(no leading zeros).
 
 ## Workflow
 Each phase ends with **Calculate …** → a confirmation popup showing only the details entered → **Edit** (close and
@@ -77,10 +91,13 @@ are hidden while entering data and are shown only after the record is saved. Pre
   Drafts are kept per employee ID, cleared once that record is saved, dropped if another device has already moved
   the vessel to the next phase, and expire after 7 days. Restored times keep the dates they were typed with.
 
-## Edit saved prediction (audit-controlled)
-Records → open a vessel → **Edit prediction**. The new last lift / SRT is recalculated from the original prediction
-time (not from now); completed calls also get SRT compliance and LL deviation re-evaluated. A reason is mandatory,
-and a before/after table is shown before saving. Edited records show an **Edited ×n** pill and an **Audit trail**.
+## Edit, Remove, Archive (audit-controlled)
+Open a vessel → **Edit** on Arrival, Prediction or Departure, on open and completed calls. Edit remarks are required, a before/after
+table is shown before saving, and Quick Start, SRT, Quick Sail and Total Idle are recalculated. A prediction is recalculated from its
+original time, not from now. The score stays with the team that made the original entry. If someone else changed the record in the
+meantime, the edit is not saved and the latest version is shown.
+**Remove** (remarks required) moves a record to **Records → Archive**. Nothing is deleted and it can be restored. Archived records don't
+count in the dashboard. Every edit, remove and restore is in the record's **Audit trail**.
 
 ## Database
 - `vsr_records`, `qc_database` — as before.
@@ -89,6 +106,9 @@ and a before/after table is shown before saving. Edited records show an **Edited
 - `migration_prediction_audit.sql` (run once in Supabase → SQL Editor) — adds edit-tracking columns, the read-only
   `vsr_audit_log` table, and a trigger that refuses an edit without a reason + editor ID and logs old → new values
   in the same transaction. **Edit prediction will not save until this has been run.**
+- `migration_teams_edits_archive.sql` (run once, after the two above) — teams, duplicate-reference block, audited edits of arrival and
+  departure, archive. The prediction audit trigger above stays in place. **Run it before deploying this version**: without it the app
+  still records calls, but teams, editing and the Archive are unavailable.
 - `mark_abnormal_quick_start.sql` — one-off: relabel existing negative Quick Starts as ABNORMAL.
 - `remove_entries_by_011955.sql` — one-off: backs up and removes every record whose arrival was entered by 011955.
 - `cleanup_incomplete_until_2026-09-28.sql` — one-off: backs up and removes incomplete records created up to 28 Sep 2026.

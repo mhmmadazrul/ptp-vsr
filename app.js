@@ -7,6 +7,8 @@
 
 // ── CONSTANTS ──────────────────────────────────────────────
 const TARGET = { qs: 20, qsail: 17, idle: 37, rate: 80, srtWindow: 15 };
+const STALE_HOURS = 48;            // an unfinished record leaves Home after this long
+const HOME_RELOAD_MIN = 5;         // Home reloads its data this often while it is on screen
 const GANTRY_M_PER_BAY = 17.5;
 const DEFAULT_QC_SPEED = 50;
 
@@ -28,6 +30,7 @@ const PHASES = {
 };
 
 const VIEWS = [
+  { id: 'home',       label: 'Home',       icon: 'ti-home' },
   { id: 'arrival',    label: 'Arrival',    icon: 'ti-anchor' },
   { id: 'prediction', label: 'Prediction', icon: 'ti-calculator' },
   { id: 'departure',  label: 'Departure',  icon: 'ti-sailboat' },
@@ -44,9 +47,14 @@ const store = {
 
 let QC_DB = [];
 const S = {
-  view: store.get('ptp_view') || 'arrival',
+  view: store.get('ptp_view') || 'home',
   operator: store.get('ptp_op') || '',
-  records: [],
+  team: undefined,    // 'A' | 'B' | 'C' | null (No team) | undefined (not known yet)
+  records: [],        // active records
+  archived: [],       // removed records, kept for safekeeping
+  dbReady: true,      // false until migration_teams_edits_archive.sql has been run
+  lastLoad: 0,
+  loadError: '',
   loaded: false,
   loading: false,
   arrDraft: { vessel: '', reference: '', fl: null, rtw: null, fli: null, remarks: '', dates: null },
@@ -57,6 +65,9 @@ const S = {
   depDraft: {},       // { recordId: { ll, po, srt, line, rem, dates } } — survives tab switches
   recFilter: 'all',
   recSearch: '',
+  recTeam: 'all',
+  showArchive: false,
+  teamFilter: 'all',
   monthFilter: 'all',
   weekFilter: 'all'
 };
@@ -151,6 +162,44 @@ function classifySRT(srt, actualLL) {
 }
 const phaseOf = r => !r.predicted_last_lift_time ? 'arrival' : !r.actual_last_lift_time ? 'prediction' : 'completed';
 
+// ── TEAMS ─────────────────────────────────────────────────
+// The database stamps the team from the employee ID when a phase is first saved (see the migration).
+// Quick Start counts for the arrival team, SRT for the prediction team, Quick Sail and Total Idle for the departure team.
+const TEAMS = ['A', 'B', 'C'];
+const TEAM_OPTS = [['all', 'All'], ['A', 'A'], ['B', 'B'], ['C', 'C'], ['N', 'No team']];
+const teamKey = t => TEAMS.includes(t) ? t : 'N';
+const teamName = t => teamKey(t) === 'N' ? 'No team' : 'Team ' + t;
+const teamChip = t => `<span class="tm tm-${teamKey(t)}" title="${teamName(t)}" aria-label="${teamName(t)}">${teamKey(t) === 'N' ? '–' : t}</span>`;
+/** Arr → Pred → Dep, each with the team that entered it */
+function phaseTrack(r) {
+  const ph = phaseOf(r);
+  const st = (done, t, l) => `<span class="pt-s">${done ? teamChip(t) : '<span class="tm tm-empty"></span>'}${l}</span>`;
+  return `<span class="ptrack">${st(true, r.arrival_team, 'Arr')}<i></i>${st(ph !== 'arrival', r.prediction_team, 'Pred')}<i></i>${st(ph === 'completed', r.departure_team, 'Dep')}</span>`;
+}
+const teamSeg = (id, cur) => `<div class="seg" id="${id}" role="group" aria-label="Team">${TEAM_OPTS.map(([k, l]) => `<button type="button" data-team="${k}" aria-pressed="${cur === k}">${l}</button>`).join('')}</div>`;
+async function loadTeam() {
+  const id = S.operator;
+  if (!id) return;
+  let t = null;
+  try {
+    const { data, error } = await window.sb.rpc('vsr_team_of', { p_employee_id: id });
+    if (error) throw error;
+    t = data || null;
+  } catch (e) { console.warn('Team lookup unavailable', e.message || e); t = undefined; }
+  if (id !== S.operator) return;
+  S.team = t;
+  $('#op-team').html(t === undefined ? '' : teamChip(t));
+}
+
+// ── VESSEL REFERENCE (used once only) ─────────────────────
+const refKey = x => String(x || '').toUpperCase().replace(/\s+/g, '');
+/** The record already using this reference (active or archived), or undefined */
+function findRef(ref, exceptId) {
+  const k = refKey(ref);
+  return k ? S.records.concat(S.archived).find(r => r.id !== exceptId && refKey(r.vessel_reference) === k) : undefined;
+}
+const isEdited = r => !!(r.last_edited_at || r.prediction_edited);
+
 // ── DATE-AWARE TIMES ───────────────────────────────────────
 // Every time field carries a calendar date, saved to the *_at (timestamptz) columns.
 //  • First field of a group: today (or yesterday if the time would be > 60 min in the future).
@@ -185,7 +234,8 @@ function recAt(r, atKey, hmKey, anchor) {
 /** Display a stored time with its date (falls back to HH:mm for legacy rows) */
 const showAt = (r, atKey, hmKey) => r[atKey] ? fmtAt(new Date(r[atKey])) : (r[hmKey] || '');
 
-const DT_GROUPS = { arr: ['a-fl', 'a-rtw', 'a-fli'], dep: ['d-ll', 'd-po', 'd-srt', 'd-line'] };
+const DT_GROUPS = { arr: ['a-fl', 'a-rtw', 'a-fli'], dep: ['d-ll', 'd-po', 'd-srt', 'd-line'],
+  earr: ['ea-fl', 'ea-rtw', 'ea-fli'], edep: ['ed-ll', 'ed-po', 'ed-srt', 'ed-line'] };   // edit dialogs
 let DT = {};        // { fieldId: { date:'YYYY-MM-DD', manual:bool } }
 let DTW = {};       // { fieldId: kendoTimePicker }
 const groupOf = id => Object.keys(DT_GROUPS).find(g => DT_GROUPS[g].includes(id));
@@ -244,9 +294,9 @@ function openDatePop(id, chip) {
     <label class="dpop-pick"><i class="ti ti-calendar-search"></i>Pick date…<input type="date" value="${DT[id].date}"></label>
     ${DT[id].manual ? '<button type="button" class="dpop-auto" data-auto="1"><i class="ti ti-wand"></i>Back to auto</button>' : ''}
   </div>`).appendTo(document.body);
-  const set = d => { DT[id].date = d; DT[id].manual = true; closeDatePop(); dtSync(groupOf(id)); onDTChange(groupOf(id)); };
+  const set = d => { DT[id].date = d; DT[id].manual = true; DT[id].user = true; closeDatePop(); dtSync(groupOf(id)); onDTChange(groupOf(id)); };
   pop.on('click', '[data-d]', function () { set(this.getAttribute('data-d')); });
-  pop.on('click', '[data-auto]', () => { DT[id].manual = false; closeDatePop(); dtSync(groupOf(id)); onDTChange(groupOf(id)); });
+  pop.on('click', '[data-auto]', () => { DT[id].manual = false; DT[id].user = false; closeDatePop(); dtSync(groupOf(id)); onDTChange(groupOf(id)); });
   pop.find('input').on('click', function () { try { this.showPicker(); } catch (e) {} }).on('change', function () { if (this.value) set(this.value); });
   const r = chip.getBoundingClientRect(), w = pop.outerWidth();
   pop.css({ top: window.scrollY + r.bottom + 4, left: Math.max(8, Math.min(window.scrollX + r.right - w, window.scrollX + document.documentElement.clientWidth - w - 8)) });
@@ -255,7 +305,7 @@ function closeDatePop() { $('#dpop').remove(); }
 $(document).on('click.dpop', e => { if (!$(e.target).closest('#dpop, .dchip').length) closeDatePop(); });
 $(window).on('resize.dpop', closeDatePop);
 /** Re-evaluate the current form after a date change */
-function onDTChange(g) { if (g === 'arr') evalArrival(); else if (g === 'dep' && W.depRec) evalDeparture(W.depRec); }
+function onDTChange(g) { if (g === 'arr') evalArrival(); else if (g === 'dep' && W.depRec) evalDeparture(W.depRec); else if (EE) evalEdit(); }
 
 function relTime(iso) {
   const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -396,8 +446,8 @@ function vesselPicker(sel, list, metaFn, onPick) {
 function setBusy(btn, busy, label) {
   if (!btn) return;
   const $el = btn.element;
-  if (busy) { $el.data('label', $el.find('.k-button-text').html()); btn.enable(false); $el.find('.k-button-text').html('<span class="spin"></span>' + (label || 'Saving…')); }
-  else { btn.enable(true); if ($el.data('label')) $el.find('.k-button-text').html($el.data('label')); }
+  if (busy) { $el.data('label', $el.find('span.k-button-text').html()); btn.enable(false); $el.find('span.k-button-text').html('<span class="spin"></span>' + (label || 'Saving…')); }
+  else { btn.enable(true); if ($el.data('label')) $el.find('span.k-button-text').html($el.data('label')); }
 }
 
 function timeField(id, label, hint) {
@@ -424,8 +474,9 @@ function normalizeTime(raw) {
 }
 /** Field-to-field flow for keyboard / numeric-keypad entry */
 const NEXT_FIELD = {
-  'a-vessel': 'a-ref', 'a-ref': 'a-fl', 'a-fl': 'a-rtw', 'a-rtw': 'a-fli', 'a-fli': 'a-rem',
+  'a-ref': 'a-vessel', 'a-vessel': 'a-fl', 'a-fl': 'a-rtw', 'a-rtw': 'a-fli', 'a-fli': 'a-rem',
   'd-ll': 'd-po', 'd-po': 'd-srt', 'd-srt': 'd-line', 'd-line': 'd-rem',
+  'ea-fl': 'ea-rtw', 'ea-rtw': 'ea-fli', 'ea-fli': 'ea-rem', 'ed-ll': 'ed-po', 'ed-po': 'ed-srt', 'ed-srt': 'ed-line', 'ed-line': 'ed-rem',
   'p-cmph': 'p-f1', 'p-f1': 'p-f2', 'p-f2': 'p-f3', 'p-f3': 'p-f4', 'p-f4': 'p-f5', 'p-f5': 'p-f6', 'p-f6': 'p-f7', 'p-f7': 'p-f8', 'p-f8': 'p-rem'
 };
 function focusField(id) {
@@ -562,12 +613,21 @@ async function loadRecords(silent) {
   S.loading = true;
   $('#refresh-btn').addClass('is-spinning');
   try {
-    const { data, error } = await window.sb.from('vsr_records').select('*').order('created_at', { ascending: false });
-    if (error) throw error;
-    S.records = data || [];
-    S.loaded = true;
+    const all = [];
+    for (let from = 0; ; from += 1000) {            // the API returns at most 1,000 rows per request
+      const { data, error } = await window.sb.from('vsr_records').select('*')
+        .order('created_at', { ascending: false }).order('id').range(from, from + 999);
+      if (error) throw error;
+      all.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+    S.records = all.filter(r => !r.archived_at);
+    S.archived = all.filter(r => r.archived_at).sort((a, b) => String(b.archived_at).localeCompare(String(a.archived_at)));
+    S.dbReady = !all.length || 'arrival_team' in all[0];
+    S.loaded = true; S.loadError = ''; S.lastLoad = Date.now();
   } catch (e) {
     console.error('Load error', e);
+    S.loadError = String(e.message || e);
     if (!silent) toast('Could not load records: ' + (e.message || e), 'error');
   }
   S.loading = false;
@@ -595,12 +655,20 @@ async function dbWrite(run, payload) {
 }
 async function dbInsert(rec) {
   const err = await dbWrite(b => window.sb.from('vsr_records').insert([b]), rec);
-  if (err) { toast('Save failed: ' + (err.message || err), 'error'); return false; }
+  if (err) {
+    toast(err.code === 'VSR01' ? err.message : 'Save failed: ' + (err.message || err), 'error');
+    if (err.code === 'VSR01') { await loadRecords(true); if (S.view === 'arrival') checkRef(); }   // someone else just used it
+    return false;
+  }
   return true;
 }
 async function dbUpdate(id, updates) {
   const err = await dbWrite(b => window.sb.from('vsr_records').update(b).eq('id', id), updates);
-  if (err) { toast('Update failed: ' + (err.message || err), 'error'); return false; }
+  if (err) {
+    const gone = err.code === 'VSR03' || err.code === 'VSR04' || /saved prediction/.test(err.message || '');
+    toast(gone ? 'Not saved: this vessel was already updated on another device. Refresh to see the latest.' : 'Update failed: ' + (err.message || err), 'error');
+    return false;
+  }
   return true;
 }
 
@@ -623,7 +691,7 @@ function renderRoot() {
       <div class="appbar-actions">
         <button id="help-btn" class="icon-btn" title="Guide for this screen" aria-label="Show guide for this screen"><i class="ti ti-help"></i></button>
         <button id="refresh-btn" class="icon-btn" title="Refresh data" aria-label="Refresh data"><i class="ti ti-refresh"></i></button>
-        <button id="op-btn" class="op-chip" title="Switch operator"><i class="ti ti-user-circle"></i><span>${esc(S.operator)}</span><i class="ti ti-switch-horizontal op-sw"></i></button>
+        <button id="op-btn" class="op-chip" title="Switch operator"><i class="ti ti-user-circle"></i><span>${esc(S.operator)}</span><b id="op-team">${S.team === undefined ? '' : teamChip(S.team)}</b><i class="ti ti-switch-horizontal op-sw"></i></button>
       </div>
     </div>
     <nav class="tabs" role="tablist">
@@ -638,8 +706,8 @@ function renderRoot() {
 
   const mobile = window.matchMedia('(max-width: 760px)').matches;
   notifier = $('#notify').kendoNotification({
-    position: mobile ? { pinned: true, bottom: 86, right: 14 } : { pinned: true, bottom: 24, right: 24 },
-    stacking: 'up',
+    position: mobile ? { pinned: true, top: 66, right: 14 } : { pinned: true, bottom: 24, right: 24 },
+    stacking: mobile ? 'down' : 'up',          // on phones: at the top, clear of the dialog buttons
     autoHideAfter: 4500,
     button: true,
     width: 'min(360px, calc(100vw - 28px))'
@@ -658,7 +726,11 @@ function renderRoot() {
 
   updateNavCounts();
   renderView();
-  if (!store.get(tourSeenKey())) setTimeout(() => { if (!$('.k-dialog:visible').length && S.view === 'arrival') startTour('arrival'); }, 700);
+  loadTeam();
+}
+/** First sign-in (or first visit after a big update): show the Home guide once the vessels are on screen */
+function maybeStartTour() {
+  if (S.operator && !store.get(tourSeenKey())) setTimeout(() => { if (!TOUR && !$('.k-dialog:visible').length && S.view === 'home') startTour('home'); }, 600);
 }
 
 function updateNavCounts() {
@@ -672,8 +744,9 @@ function updateNavCounts() {
 
 function go(view, opts) {
   closeTour();
-  if (!VIEWS.some(v => v.id === view)) view = 'arrival';
+  if (!VIEWS.some(v => v.id === view)) view = 'home';
   S.view = view;
+  S.showArchive = !!(opts && opts.archive);
   store.set('ptp_view', view);
   if (opts && opts.predSel !== undefined) S.predSel = opts.predSel;
   if (opts && opts.depSel !== undefined) S.depSel = opts.depSel;
@@ -681,7 +754,7 @@ function go(view, opts) {
   $('.tab').each(function () { this.setAttribute('aria-selected', this.getAttribute('data-view') === view); });
   renderView();
   window.scrollTo({ top: 0, behavior: 'smooth' });
-  if (view !== 'arrival') loadRecords(true).then(() => { if (S.view === view) refreshCurrentLists(); });
+  loadRecords(true).then(() => { if (S.view === view) refreshCurrentLists(); });
 }
 
 function teardownView() {
@@ -702,22 +775,29 @@ function renderView() {
   v.off();
   v.on('input change', 'input, textarea', () => saveDrafts());
   v.on('click', '.dpop button, [data-now]', () => saveDrafts());
+  if (!S.loaded && S.view !== 'arrival' && S.loadError) {
+    v.html(`<section class="card">${emptyState('ti-wifi-off', 'Could not load the records', 'Check your connection, then try again.')}<div class="retry"><button type="button" id="retry-btn" class="empty-cta">Try again</button></div></section>`);
+    $('#retry-btn').on('click', async () => { S.loadError = ''; renderView(); await loadRecords(); renderView(); });
+    return;
+  }
   if (!S.loaded && S.view !== 'arrival') {
     v.html('<div class="loading-block"><span id="ldr"></span><div>Loading records…</div></div>');
     $('#ldr').kendoLoader({ type: 'infinite-spinner', size: 'large' });
     return;
   }
-  ({ arrival: renderArrival, prediction: renderPrediction, departure: renderDeparture, records: renderRecords, dashboard: renderDashboard })[S.view](v);
+  ({ home: renderHome, arrival: renderArrival, prediction: renderPrediction, departure: renderDeparture, records: renderRecords, dashboard: renderDashboard })[S.view](v);
 }
 
 /** After a background reload, refresh just the vessel queues / lists without losing typed input */
 function refreshCurrentLists() {
-  if (!S.loaded) return;
+  if (!S.loaded) { if (S.loadError && S.view !== 'arrival') renderView(); return; }
   pruneDrafts();
-  if (S.view === 'prediction' && !S.predSel) renderView();
+  if (S.view === 'home') { if (!$('.k-dialog:visible').length) renderView(); }
+  else if (S.view === 'arrival') checkRef();
+  else if (S.view === 'prediction' && !S.predSel) renderView();
   else if (S.view === 'departure' && !S.depSel) renderView();
-  else if (S.view === 'records' && W.recDS) { W.recDS.data(filteredRecords()); updateFilterCounts(); }
-  else if (S.view === 'dashboard' && !$v().children().length) renderView();
+  else if (S.view === 'records') { if ($('#r-body').length) paintRecords(); else renderView(); }
+  else if (S.view === 'dashboard' && ($v().find('.loading-block').length || !$v().children().length)) renderView();
   else if (['prediction', 'departure'].includes(S.view) && $v().find('.loading-block').length) renderView();
 }
 
@@ -754,18 +834,104 @@ function renderLogin(root) {
     const v = String(tb.value() || '').trim().toUpperCase();
     if (!v) { setMsg('op-inp', 'Please enter your employee ID.', 'error'); tb.focus(); return; }
     S.operator = v; store.set('ptp_op', v);
+    S.team = undefined;
     const restored = loadDrafts();
+    if (!restored) { S.view = 'home'; store.set('ptp_view', 'home'); }
     renderRoot();
     if (restored) toast('Unsaved entries restored from this device', 'info');
-    loadRecords().then(() => refreshCurrentLists());
+    loadRecords().then(() => { refreshCurrentLists(); maybeStartTour(); });
   });
 }
 function logout() {
   saveDrafts(true);                                   // keep this operator's drafts for when they sign back in
-  S.operator = ''; store.del('ptp_op');
+  S.operator = ''; S.team = undefined; store.del('ptp_op');
   S.arrDraft = emptyArr(); S.predDrafts = {}; S.predDraft = emptyPred(); S.depDraft = {}; S.predSel = null; S.depSel = null;
   teardownView();
   renderRoot();
+}
+
+// ── HOME: VESSELS AT THE WHARF NOW ────────────────────────
+const HOME_ST = {
+  late: { cls: 'late', icon: 'ti-alert-triangle', label: 'Past SRT' },
+  pred: { cls: 'pred', icon: 'ti-clock-hour-4',   label: 'Awaiting departure' },
+  arr:  { cls: 'arr',  icon: 'ti-calculator',     label: 'Awaiting prediction' }
+};
+const isStale = r => phaseOf(r) !== 'completed' && Date.now() - new Date(r.created_at).getTime() > STALE_HOURS * 3600000;
+const durText = m => m < 60 ? m + ' min' : Math.floor(m / 60) + 'h ' + pad(m % 60) + 'm';
+/** Status, main time and sort order of one vessel at the wharf */
+function homeInfo(r) {
+  const now = new Date();
+  if (phaseOf(r) === 'arrival') {
+    const rtw = recAt(r, 'rtw_at', 'rtw_time');
+    return { st: 'arr', main: 'RTW ' + toHM(rtw), sub: 'alongside ' + durText(Math.max(0, diffMin(rtw, now))), order: 9e15 + rtw.getTime() };
+  }
+  const srt = recAt(r, 'suggested_srt_at', 'suggested_srt', recAt(r, 'predicted_last_lift_at', 'predicted_last_lift_time'));
+  const m = diffMin(now, srt);
+  const day = ymd(srt) === ymd(now) ? '' : ' · ' + srt.getDate() + ' ' + MO[srt.getMonth()];
+  return { st: m < 0 ? 'late' : 'pred', main: 'SRT ' + toHM(srt), sub: (m < 0 ? durText(-m) + ' over' : m === 0 ? 'now' : 'in ' + durText(m)) + day, order: srt.getTime() };
+}
+/** Decorative ship alongside the wharf: the hull colour shows the status, the containers mean nothing */
+function shipSVG(st) {
+  const cols = { late: [4, 4, 4, 4, 4, 4, 4, 4], pred: [3, 4, 4, 2, 4, 3, 4, 4], arr: [2, 3, 1, 2, 0, 1, 3, 2] }[st];
+  const pal = ['#7F99B2', '#B9C6D3', '#94ABC0', '#D3DBE3', '#6A859F'];
+  let box = '';
+  cols.forEach((h, i) => { for (let j = 0; j < h; j++) box += `<rect x="${98 + i * 25}" y="${83 - 11 * (j + 1)}" width="24" height="10" rx="1" fill="${pal[(i * 2 + j * 3) % 5]}"/>`; });
+  return `<svg class="ship ${st}" aria-hidden="true" viewBox="0 0 360 150"><rect width="360" height="150" fill="#EDF4FA"/>
+    <path d="M214 108V22M250 108V22M150 26H300M232 6L150 26M232 6L300 26M232 6V26M214 62H250" stroke="#BCCBD9" stroke-width="4" fill="none"/>
+    <rect y="100" width="360" height="14" fill="#AEB8C4"/><rect y="112" width="360" height="38" fill="#A9CBE4"/>${box}
+    <rect class="hull" x="34" y="50" width="14" height="33"/><path d="M54 83V34h34v49z" fill="#fff" stroke="#8C9BAB" stroke-width="1.5"/><path d="M50 34h42v8H50z" fill="#33475B"/>
+    <path d="M61 54h20M61 64h20M61 74h20" stroke="#8C9BAB" stroke-width="3" stroke-dasharray="4 4"/>
+    <path class="hull" d="M20 83H302L338 72L312 122Q308 130 299 130H38Q30 130 28 122z"/><path d="M27 118H314L312 122Q308 130 299 130H38Q30 130 28 122z" fill="#5C2A2A"/>
+    <path d="M0 126q11-6 22 0t22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0 22 0V150H0z" fill="#7FB0D3"/></svg>`;
+}
+const hPill = st => `<span class="pill h-${st}"><i class="ti ${HOME_ST[st].icon}"></i>${HOME_ST[st].label}</span>`;
+
+function renderHome(v) {
+  const stale = S.records.filter(isStale);
+  const list = S.records.filter(r => phaseOf(r) !== 'completed' && !isStale(r)).map(r => ({ r, h: homeInfo(r) })).sort((a, b) => a.h.order - b.h.order);
+  const n = { late: 0, pred: 0, arr: 0 };
+  list.forEach(x => n[x.h.st]++);
+  const now = new Date();
+  v.html(`
+  <div class="home-head"><h1>At the wharf now</h1><span>${fmtDay(ymd(now))}, ${toHM(now)}${list.length ? '. Next to sail first.' : ''}</span></div>
+  <div class="home-tiles">
+    ${['late', 'pred', 'arr'].map(k => `<div class="htile"><span class="ht-ic h-${k}"><i class="ti ${HOME_ST[k].icon}"></i></span><div><b>${n[k]}</b><span>${HOME_ST[k].label}</span></div></div>`).join('')}
+    <div class="htile"><span class="ht-ic"><i class="ti ti-ship"></i></span><div><b>${list.length}</b><span>Vessels alongside</span></div></div>
+  </div>
+  ${list.length ? `<div class="home-grid">${list.map(({ r, h }) => `
+    <article class="hv">
+      <button type="button" class="hv-open" data-id="${esc(r.id)}" aria-label="Open ${esc(r.vessel_name)}">
+        ${shipSVG(h.st)}
+        <span class="hv-b">
+          <span class="hv-top"><span class="hv-n"><b>${esc(r.vessel_name)}</b><em>${esc(r.vessel_reference)}</em></span>${hPill(h.st)}</span>
+          <span class="hv-time"><b>${esc(h.main)}</b><span class="hc-${h.st}">${esc(h.sub)}</span></span>
+          <span class="hv-x">${phaseTrack(r)}${miniChip('QS', r.quick_start_minutes, isAbnormalQS(r) ? ABN : r.quick_start_class)}</span>
+        </span>
+      </button>
+      <button type="button" class="hv-act ${h.st}" data-act="${esc(r.id)}">${h.st === 'arr' ? 'Predict' : 'Record departure'}</button>
+    </article>`).join('')}</div>`
+    : `<section class="card home-empty">${emptyState('ti-ship-off', 'No vessels at the wharf', 'A vessel appears here once its arrival is saved, and leaves when its departure is saved.', { view: 'arrival', text: 'Record an arrival' })}</section>`}
+  ${stale.length ? `<div class="home-stale"><i class="ti ti-alert-triangle"></i><span>${stale.length === 1
+      ? `<b>${esc(stale[0].vessel_name)} (${esc(stale[0].vessel_reference)})</b> has been open for more than ${STALE_HOURS} hours, so it is off this page.`
+      : `<b>${stale.length} records</b> have been open for more than ${STALE_HOURS} hours, so they are off this page.`} Finish ${stale.length === 1 ? 'it, or remove it' : 'them, or remove them'} to the Archive.</span><button type="button" id="stale-btn">Review</button></div>` : ''}`);
+
+  const rec = id => S.records.find(x => x.id === id);
+  v.on('click', '.hv-open', function () { const r = rec(this.getAttribute('data-id')); if (r) openRecord(r); });
+  v.on('click', '.hv-act', function () {
+    const r = rec(this.getAttribute('data-act')); if (!r) return;
+    if (phaseOf(r) === 'arrival') go('prediction', { predSel: r.id }); else go('departure', { depSel: r.id });
+  });
+  $('#stale-btn').on('click', () => {
+    if (stale.length === 1) return openRecord(stale[0]);
+    const dlg = openDialog({ title: `Open for more than ${STALE_HOURS} hours`, width: 560, html: `<div class="rec-list">${stale.map(recordRow).join('')}</div>` });
+    dlg.element.on('click', '.rec-row', function () { const r = rec(this.getAttribute('data-id')); dlg.close(); if (r) openRecord(r); });
+  });
+  // Keep the countdowns moving; reload the data every few minutes while the page is being looked at
+  clockTimer = setInterval(async () => {
+    if (document.visibilityState === 'hidden' || TOUR || $('.k-dialog:visible').length) return;
+    if (Date.now() - S.lastLoad > HOME_RELOAD_MIN * 60000) await loadRecords(true);
+    if (S.view === 'home' && !TOUR && !$('.k-dialog:visible').length) renderView();
+  }, 60000);
 }
 
 // ── PHASE 1: ARRIVAL ──────────────────────────────────────
@@ -776,18 +942,20 @@ function renderArrival(v) {
   <div class="layout">
     <div class="col-main">
       <section class="card">
-        <h2 class="card-t"><i class="ti ti-ship"></i>Vessel information</h2>
-        <div class="grid g2">
-          <div class="fld">
-            <label class="k-label fld-label" for="a-vessel">Vessel name <span class="req">*</span></label>
-            <input id="a-vessel" />
-            <div class="fld-msg" id="a-vessel-msg"></div>
-          </div>
-          <div class="fld">
-            <label class="k-label fld-label" for="a-ref">Vessel reference <span class="req">*</span></label>
-            <input id="a-ref" />
-            <div class="fld-msg" id="a-ref-msg"></div>
-          </div>
+        <h2 class="card-t"><i class="ti ti-hash"></i>Vessel reference <span class="req">*</span></h2>
+        <div class="fld">
+          <input id="a-ref" aria-label="Vessel reference" />
+          <div class="fld-msg" id="a-ref-msg"></div>
+        </div>
+        <div id="a-ref-box" aria-live="polite"></div>
+      </section>
+
+      <fieldset id="a-lock" class="lockset">
+      <section class="card">
+        <div class="fld">
+          <label class="k-label fld-label" for="a-vessel">Vessel name <span class="req">*</span></label>
+          <input id="a-vessel" />
+          <div class="fld-msg" id="a-vessel-msg"></div>
         </div>
       </section>
 
@@ -806,6 +974,7 @@ function renderArrival(v) {
         <textarea id="a-rem"></textarea>
         <div class="fld-msg" id="a-rem-msg"></div>
       </section>
+      </fieldset>
     </div>
 
     <aside class="col-side">
@@ -819,9 +988,15 @@ function renderArrival(v) {
   W.vessel = $('#a-vessel').kendoTextBox({ placeholder: 'e.g. EVER GIVEN', size: 'large', value: d.vessel }).data('kendoTextBox');
   $('#a-vessel').css('text-transform', 'uppercase').on('input', function () { S.arrDraft.vessel = upperInput(this); setMsg('a-vessel', ''); });
   W.ref = $('#a-ref').kendoTextBox({ placeholder: 'e.g. VOY-2026-001', size: 'large', value: d.reference }).data('kendoTextBox');
-  $('#a-ref').css('text-transform', 'uppercase').on('input', function () { S.arrDraft.reference = upperInput(this); setMsg('a-ref', ''); });
+  $('#a-ref').css('text-transform', 'uppercase').on('input', function () { S.arrDraft.reference = upperInput(this); setMsg('a-ref', ''); checkRef(); });
   $('#a-vessel, #a-ref').attr({ autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false', enterkeyhint: 'next' });
   enterToNext('a-vessel'); enterToNext('a-ref');
+  v.on('click', '[data-dup]', () => {
+    const r = findRef(S.arrDraft.reference); if (!r) return checkRef();
+    if (r.archived_at) return confirmRestore(r);
+    const ph = phaseOf(r);
+    if (ph === 'arrival') go('prediction', { predSel: r.id }); else if (ph === 'prediction') go('departure', { depSel: r.id }); else openRecord(r);
+  });
 
   const onT = () => evalArrival();
   W.fl = initTimePicker('a-fl', d.fl, onT);
@@ -838,6 +1013,25 @@ function renderArrival(v) {
   $('#a-clear').on('click', () => { S.arrDraft = emptyArr(); saveDrafts(true); renderView(); });
 
   evalArrival();
+  checkRef();          // after the widgets exist: Kendo widgets created inside a disabled fieldset stay disabled
+}
+
+/** Poka-yoke: a vessel reference can be used once. The rest of the form stays locked until it is new. */
+function checkRef() {
+  if (!document.getElementById('a-lock')) return;
+  const ref = S.arrDraft.reference, key = refKey(ref), dup = findRef(ref), ok = !!key && !dup;
+  const box = $('#a-ref-box');
+  if (dup) {
+    const ph = phaseOf(dup);
+    const status = dup.archived_at ? 'In the Archive' : PHASES[ph].label;
+    const btn = dup.archived_at ? 'Restore record' : ph === 'arrival' ? 'Go to Prediction' : ph === 'prediction' ? 'Go to Departure' : 'View record';
+    box.html(`<div class="dup" role="alert"><div class="dup-t"><i class="ti ti-alert-triangle"></i>${esc(dup.vessel_reference)} is already in the system</div>
+      <div class="dup-b"><b>${esc(dup.vessel_name)}</b>, ${status}<br>Arrival entered ${esc(fmtDateTime(dup.created_at))} by ${esc(dup.operator_id)} ${teamChip(dup.arrival_team)}</div>
+      <button type="button" data-dup>${btn}</button></div>`);
+  } else box.html(ok && S.loaded ? '<div class="ref-ok"><i class="ti ti-check"></i>New reference, you can continue</div>' : !key ? '<div class="ref-hint">Enter this first. Each reference can be used only once.</div>' : '');
+  document.getElementById('a-lock').disabled = !ok;
+  $('#a-ref').closest('.k-textbox').toggleClass('k-invalid', !!dup);
+  if (W.save) { W.save.enable(ok); W.save.element.find('span.k-button-text').html(dup ? '&nbsp;Reference already used' : '&nbsp;Calculate arrival'); }
 }
 
 function evalArrival() {
@@ -926,6 +1120,7 @@ function confirmArrival() {
   const rem = String(W.rem.value() || '').trim();
   const r = evalArrival();
   const errs = [];
+  if (findRef(ref)) { checkRef(); return; }
   if (!vessel) { setMsg('a-vessel', 'Vessel name is required', 'error'); errs.push('vessel name'); }
   if (!ref) { setMsg('a-ref', 'Vessel reference is required', 'error'); errs.push('reference'); }
   if (!r) {
@@ -935,14 +1130,12 @@ function confirmArrival() {
   if (!rem) { setMsg('a-rem', 'Remarks are mandatory', 'error'); errs.push('remarks'); }
   if (errs.length) { toast('Please complete: ' + errs.join(', '), 'warning'); focusFirstError(); return; }
 
-  const dup = S.records.find(x => phaseOf(x) !== 'completed' && x.vessel_name === vessel && String(x.vessel_reference || '').toUpperCase() === ref);
   openDialog({
     title: 'Confirm arrival details',
     width: 460,
     html: `<div class="dlg-sum">
       ${cfLead}
       <div class="dlg-vessel"><i class="ti ti-ship"></i>${esc(vessel)} <span>· ${esc(ref)}</span></div>
-      ${dup ? `<div class="cf-warn"><i class="ti ti-alert-triangle"></i><div><b>Possible duplicate</b> — this vessel already has an open record (${esc(PHASES[phaseOf(dup)].label.toLowerCase())}, created ${esc(relTime(dup.created_at))}).</div></div>` : ''}
       ${cfSec('Arrival times')}
       ${cfKV('First line', esc(fmtDT(r.flAt)))}
       ${cfKV('Vessel secured (RTW)', esc(fmtDT(r.rtwAt)))}
@@ -978,9 +1171,9 @@ async function saveArrival({ vessel, ref, rem, r }) {
   setBusy(W.save, true);
   const ok = await dbInsert(rec);
   setBusy(W.save, false);
-  if (!ok) return;
+  if (!ok) { checkRef(); return; }
 
-  S.records.unshift(rec);
+  S.records.unshift(Object.assign(rec, { arrival_team: S.team || null, edit_count: 0 }));
   updateNavCounts();
   S.arrDraft = emptyArr();
   saveDrafts(true);
@@ -1260,7 +1453,7 @@ async function savePrediction() {
   if (!ok) return;
 
   const rec = S.records.find(x => x.id === id);
-  Object.assign(rec, upd);
+  Object.assign(rec, upd, { prediction_team: S.team || null });
   updateNavCounts();
   delete S.predDrafts[id];
   S.predSel = null;
@@ -1496,7 +1689,7 @@ async function saveDeparture(r) {
   const ok = await dbUpdate(r.id, upd);
   setBusy(W.save, false);
   if (!ok) return;
-  Object.assign(r, upd);
+  Object.assign(r, upd, { departure_team: S.team || null });
   updateNavCounts();
   S.depSel = null;
   delete S.depDraft[r.id];
@@ -1523,58 +1716,104 @@ function filteredRecords() {
   const q = S.recSearch.trim().toLowerCase();
   return S.records.filter(r =>
     (S.recFilter === 'all' || phaseOf(r) === S.recFilter) &&
+    (S.recTeam === 'all' || teamKey(r.arrival_team) === S.recTeam) &&
     (!q || [r.vessel_name, r.vessel_reference, r.operator_id, r.qc_number].some(x => String(x || '').toLowerCase().includes(q))));
 }
 function updateFilterCounts() {
-  const c = { all: S.records.length, arrival: 0, prediction: 0, completed: 0 };
-  S.records.forEach(r => c[phaseOf(r)]++);
+  const list = S.records.filter(r => S.recTeam === 'all' || teamKey(r.arrival_team) === S.recTeam);
+  const c = { all: list.length, arrival: 0, prediction: 0, completed: 0 };
+  list.forEach(r => c[phaseOf(r)]++);
   Object.keys(c).forEach(k => $(`[data-fc="${k}"]`).text(c[k]));
 }
 
 function renderRecords(v) {
+  if (S.showArchive) return renderArchive(v);
   v.html(`
   <section class="card toolbar-card">
     <div class="rec-tools">
       <div class="rec-search"><input id="r-search" /></div>
       <div id="r-filter"></div>
     </div>
+    <div class="rec-tools2">${teamSeg('r-team', S.recTeam)}<button type="button" class="arch-link" id="r-archive"><i class="ti ti-archive"></i><span>Archive (<span id="r-arch-n">${S.archived.length}</span>)</span></button></div>
   </section>
-  <section class="card list-card">
-    <div id="r-list" class="rec-list"></div>
-    <div id="r-pager"></div>
-  </section>`);
+  <div id="r-body"></div>`);
 
   W.search = $('#r-search').kendoTextBox({ placeholder: 'Search vessel, reference, operator, QC…', size: 'large', value: S.recSearch, clearButton: true, prefixOptions: { icon: 'search' } }).data('kendoTextBox');
   let tmr;
-  $('#r-search').on('input', function () { clearTimeout(tmr); tmr = setTimeout(() => { S.recSearch = this.value; W.recDS.data(filteredRecords()); }, 150); });
-  W.search.bind('change', function () { S.recSearch = this.value() || ''; W.recDS.data(filteredRecords()); });
+  $('#r-search').on('input', function () { clearTimeout(tmr); tmr = setTimeout(() => { S.recSearch = this.value; paintRecords(); }, 150); });
+  W.search.bind('change', function () { const q = this.value() || ''; if (q !== S.recSearch) { S.recSearch = q; paintRecords(); } });   // same text: don't redraw under the user's tap
 
   const filters = [['all', 'All'], ['arrival', 'Predict'], ['prediction', 'Depart'], ['completed', 'Done']];
   W.filter = $('#r-filter').kendoButtonGroup({
     size: 'large',
     items: filters.map(([k, l]) => ({ text: l, attributes: { 'data-f': k }, selected: S.recFilter === k })),
-    select(e) { S.recFilter = filters[e.indices[0]][0]; W.recDS.data(filteredRecords()); }
+    select(e) { S.recFilter = filters[e.indices[0]][0]; paintRecords(); }
   }).data('kendoButtonGroup');
   $('#r-filter .k-button').each(function (i) {
     $(this).find('.k-button-text').append(` <span class="fc" data-fc="${filters[i][0]}"></span>`);
   });
-  updateFilterCounts();
+  const setTeam = k => { S.recTeam = k; $('#r-team button').each(function () { this.setAttribute('aria-pressed', this.getAttribute('data-team') === k); }); paintRecords(); };
+  $('#r-team').on('click', 'button', function () { setTeam(this.getAttribute('data-team')); });
+  $('#r-archive').on('click', () => { S.showArchive = true; renderView(); window.scrollTo({ top: 0 }); });
+  v.on('click', '[data-more]', function () { setTeam(this.getAttribute('data-more')); window.scrollTo({ top: 0 }); });
+  v.on('click keydown', '.rec-row', function (e) {
+    if (e.type === 'keydown' && e.key !== 'Enter') return;
+    const r = S.records.find(x => x.id === this.getAttribute('data-id'));
+    if (r) openRecord(r);
+  });
+  paintRecords();
+}
 
-  W.recDS = new kendo.data.DataSource({ data: filteredRecords(), pageSize: 12 });
+/** All teams: the latest few records of each team, grouped. One team: the full list with pages. */
+const GROUP_SHOW = 5;
+function paintRecords() {
+  const body = $('#r-body');
+  if (!body.length) return;
+  updateFilterCounts();
+  $('#r-arch-n').text(S.archived.length);
+  const list = filteredRecords();
+  if (W.recDS && S.recTeam !== 'all' && $('#r-list').length) { W.recDS.data(list); return; }
+  kendo.destroy(body); W.recDS = null;
+  if (S.recTeam === 'all') {
+    const groups = TEAMS.concat('N').map(k => [k, list.filter(r => teamKey(r.arrival_team) === k)]).filter(g => g[1].length);
+    body.html(groups.length ? `<div class="grp-note">Grouped by the team that entered the arrival</div>` + groups.map(([k, rs]) => `<section class="card list-card grp">
+        <h2 class="grp-h tmh-${k}">${k === 'N' ? 'No team' : 'Team ' + k}<span>${rs.length} record${rs.length > 1 ? 's' : ''}</span></h2>
+        <div class="rec-list">${rs.slice(0, GROUP_SHOW).map(recordRow).join('')}</div>
+        ${rs.length > GROUP_SHOW ? `<button type="button" class="grp-more" data-more="${k}">Show all ${rs.length}</button>` : ''}
+      </section>`).join('')
+      : `<section class="card list-card">${emptyState('ti-search', 'No matching records', S.records.length ? 'Try a different search or filter.' : 'Records appear here once an arrival is saved.')}</section>`);
+    return;
+  }
+  body.html('<section class="card list-card"><div id="r-list" class="rec-list"></div><div id="r-pager"></div></section>');
+  W.recDS = new kendo.data.DataSource({ data: list, pageSize: 12 });
   W.list = $('#r-list').kendoListView({
     dataSource: W.recDS,
     selectable: false,
     template: r => recordRow(r),
     dataBound() {
-      if (!this.dataSource.total()) this.element.html(emptyState('ti-search', 'No matching records', S.records.length ? 'Try a different search or filter.' : 'Records appear here once an arrival is saved.'));
+      if (!this.dataSource.total()) this.element.html(emptyState('ti-search', 'No matching records', 'Try a different search, team or filter.'));
     }
   }).data('kendoListView');
   W.pager = $('#r-pager').kendoPager({ dataSource: W.recDS, responsive: true, buttonCount: 5, info: true, messages: { display: '{0}–{1} of {2} records', empty: '' } }).data('kendoPager');
+}
 
-  v.on('click', '.rec-row', function () {
-    const r = S.records.find(x => x.id === this.getAttribute('data-id'));
-    if (r) openRecord(r);
-  });
+// ── ARCHIVE (removed records, kept for safekeeping) ───────
+function renderArchive(v) {
+  v.html(`
+  <div class="arch-head"><button type="button" class="arch-link" id="ar-back"><i class="ti ti-chevron-left"></i>Records</button>
+    ${S.archived.length ? '<button type="button" class="arch-link" id="ar-csv"><i class="ti ti-file-spreadsheet"></i>Export CSV</button>' : ''}</div>
+  <div class="home-head"><h1>Archive</h1><span>${S.archived.length} removed record${S.archived.length === 1 ? '' : 's'}, kept for safekeeping</span></div>
+  ${S.archived.length ? `<div class="arch-list">${S.archived.map(r => `<article class="card">
+      <div class="ar-t"><div><b>${esc(r.vessel_name)}</b><span>${esc(r.vessel_reference)}</span></div>${phasePill(r)}</div>
+      <div class="ar-by">${teamChip(r.archived_team)}<span>Removed by <b>${esc(r.archived_by)}</b>, ${esc(fmtDateTime(r.archived_at))}</span></div>
+      ${cfRem(r.archived_reason)}
+      <div class="ar-act"><button type="button" class="btn2" data-view="${esc(r.id)}">View</button><button type="button" class="btn2 pri" data-restore="${esc(r.id)}">Restore</button></div>
+    </article>`).join('')}</div>` : `<section class="card">${emptyState('ti-archive', 'The Archive is empty', 'Records you remove are kept here and can be restored.')}</section>`}`);
+  const rec = id => S.archived.find(x => x.id === id);
+  $('#ar-back').on('click', () => { S.showArchive = false; renderView(); });
+  $('#ar-csv').on('click', () => exportCSV(S.archived, 'VSR_Archive'));
+  v.on('click', '[data-view]', function () { const r = rec(this.getAttribute('data-view')); if (r) openRecord(r); });
+  v.on('click', '[data-restore]', function () { const r = rec(this.getAttribute('data-restore')); if (r) confirmRestore(r); });
 }
 
 function recordRow(r) {
@@ -1592,34 +1831,36 @@ function recordRow(r) {
       <div class="rec-top"><span class="rec-name">${esc(r.vessel_name)}</span><span class="rec-ref">${esc(r.vessel_reference)}</span></div>
       <div class="rec-meta"><i class="ti ti-calendar"></i>${esc(fmtDateTime(r.created_at))}<i class="ti ti-user"></i>${esc(r.operator_id)}</div>
       <div class="rec-chips">${chips.join('')}</div>
+      ${phaseTrack(r)}
     </div>
-    <div class="rec-side">${r.prediction_edited ? `<span class="pill pill-edit" title="Prediction edited ${esc(r.prediction_edit_count || 1)}×"><i class="ti ti-pencil"></i>Edited</span>` : ''}${phasePill(r)}${ph === 'completed' ? `<span class="rec-srt">${badge(r.srt_class, 'SRT ' + (r.srt_class === 'GOOD' ? 'GOOD' : 'NQ'))}</span>` : ''}<i class="ti ti-chevron-right rec-chev"></i></div>
+    <div class="rec-side">${isEdited(r) ? `<span class="pill pill-edit"><i class="ti ti-pencil"></i>Edited</span>` : ''}${phasePill(r)}${ph === 'completed' ? `<span class="rec-srt">${badge(r.srt_class, 'SRT ' + (r.srt_class === 'GOOD' ? 'GOOD' : 'NQ'))}</span>` : ''}<i class="ti ti-chevron-right rec-chev"></i></div>
   </div>`;
 }
 const miniChip = (k, v, cls) => `<span class="mchip ${cls === ABN ? 'abn' : cls === 'GOOD' ? 'good' : 'bad'}" ${cls === ABN ? 'title="Abnormal — excluded from scores"' : ''}><em>${k}</em>${esc(v)}m</span>`;
 
 function openRecord(r) {
-  const ph = phaseOf(r);
+  const ph = phaseOf(r), arch = !!r.archived_at;
   const row = (k, v, extra) => `<div class="d-row"><span>${k}</span><b>${v == null || v === '' ? '—' : esc(v)}</b>${extra || ''}</div>`;
   const remark = t => t ? `<div class="d-rem"><i class="ti ti-message-2"></i>${esc(t)}</div>` : '';
+  const head = (n, title, phase, op, team) => `<div class="d-sec-t"><span class="dot">${n}</span><span class="d-tt">${title}</span>${teamChip(team)}<em>${esc(op || '—')}</em>${arch ? '' : `<button type="button" class="d-edit" data-edit="${phase}" aria-label="Edit ${title.toLowerCase()}"><i class="ti ti-pencil"></i>Edit</button>`}</div>`;
   let html = `<div class="detail">
     <div class="d-head"><div><div class="d-name">${esc(r.vessel_name)}</div><div class="d-sub">${esc(r.vessel_reference)} · ${esc(fmtDateTime(r.created_at))}</div></div>${phasePill(r)}</div>
-    <div class="d-sec"><div class="d-sec-t"><span class="dot">1</span>Arrival <em>by ${esc(r.operator_id)}</em></div>
+    ${arch ? `<div class="cf-warn"><i class="ti ti-archive"></i><div>In the Archive. Removed by <b>${esc(r.archived_by)}</b>, ${esc(fmtDateTime(r.archived_at))}.<br>${esc(r.archived_reason)}</div></div>` : ''}
+    <div class="d-sec">${head(1, 'Arrival', 'arrival', r.operator_id, r.arrival_team)}
       ${row('First line', showAt(r, 'first_line_at', 'first_line_time'))}${row('Vessel secured (RTW)', showAt(r, 'rtw_at', 'rtw_time'))}${row('First lift', showAt(r, 'first_lift_at', 'first_lift_time'))}
       ${row('Quick Start', r.quick_start_minutes + ' min', badge(isAbnormalQS(r) ? ABN : r.quick_start_class))}
       ${remark(r.arrival_remarks)}
     </div>`;
   if (r.predicted_last_lift_time) {
-    html += `<div class="d-sec"><div class="d-sec-t"><span class="dot">2</span>Departure prediction ${r.prediction_edited ? `<span class="pill pill-edit"><i class="ti ti-pencil"></i>Edited ×${esc(r.prediction_edit_count || 1)}</span>` : ''}<em>by ${esc(r.prediction_operator || '—')}</em></div>
+    html += `<div class="d-sec">${head(2, 'Prediction', 'prediction', r.prediction_operator, r.prediction_team)}
       ${row('QC · model', `${r.qc_number} · ${r.qc_model || '—'}`)}${row('CMPH', r.cmph)}
       ${row('Total operation time', (+r.total_min).toFixed(1) + ' min')}
       ${row('Predicted last lift', showAt(r, 'predicted_last_lift_at', 'predicted_last_lift_time'))}${row('Recommended SRT', showAt(r, 'suggested_srt_at', 'suggested_srt'))}
       ${remark(r.prediction_remarks)}
-      ${r.prediction_edited ? `<div class="audit-note"><i class="ti ti-history"></i><div>Edited <b>${esc(r.prediction_edit_count || 1)}×</b> · last by <b>${esc(r.prediction_last_edited_by || '—')}</b>${r.prediction_last_edited_at ? ' · ' + esc(fmtDateTime(r.prediction_last_edited_at)) : ''}${r.prediction_edit_reason ? `<br>Reason: ${esc(r.prediction_edit_reason)}` : ''}</div></div>` : ''}
     </div>`;
   }
   if (r.actual_last_lift_time) {
-    html += `<div class="d-sec"><div class="d-sec-t"><span class="dot">3</span>Actual departure <em>by ${esc(r.departure_operator || '—')}</em></div>
+    html += `<div class="d-sec">${head(3, 'Departure', 'departure', r.departure_operator, r.departure_team)}
       ${row('Actual last lift', showAt(r, 'actual_last_lift_at', 'actual_last_lift_time'))}${row('Pilot onboard', showAt(r, 'pilot_onboard_at', 'actual_pilot_onboard_time'))}
       ${row('Actual SRT', showAt(r, 'actual_srt_at', 'actual_srt_time'))}${row('Last line', showAt(r, 'last_line_at', 'last_line_time'))}
       ${row('SRT window', `${r.srt_window_start} – ${r.srt_window_end}`, badge(r.srt_class))}
@@ -1629,13 +1870,235 @@ function openRecord(r) {
       ${remark(r.departure_remarks)}
     </div>`;
   }
-  html += '</div>';
+  const lastBy = r.last_edited_at ? [r.last_edited_by, r.last_edited_at, r.last_edit_reason] : r.prediction_edited ? [r.prediction_last_edited_by, r.prediction_last_edited_at, r.prediction_edit_reason] : null;
+  if (lastBy) html += `<div class="audit-note"><i class="ti ti-history"></i><div>Last edited by <b>${esc(lastBy[0] || '—')}</b>${lastBy[1] ? ', ' + esc(fmtDateTime(lastBy[1])) : ''}${lastBy[2] ? `<br>${esc(lastBy[2])}` : ''}</div></div>`;
+  html += `<div class="d-act"><button type="button" class="btn2" data-trail><i class="ti ti-history"></i>Audit trail</button>${arch
+    ? '<button type="button" class="btn2 pri" data-restore><i class="ti ti-archive-off"></i>Restore</button>'
+    : '<button type="button" class="btn2 bad" data-remove><i class="ti ti-archive"></i>Remove</button>'}</div></div>`;
   const actions = [{ text: 'Close' }];
-  if (r.prediction_edited) actions.push({ text: 'Audit trail', action: () => { openAuditTrail(r); return true; } });
-  if (r.predicted_last_lift_time) actions.push({ text: 'Edit prediction', action: () => { openEditPrediction(r); return true; } });
-  if (ph === 'arrival') actions.push({ text: 'Continue to prediction', primary: true, action: () => { go('prediction', { predSel: r.id }); return true; } });
-  if (ph === 'prediction') actions.push({ text: 'Continue to departure', primary: true, action: () => { go('departure', { depSel: r.id }); return true; } });
-  openDialog({ title: 'Vessel call', html, actions, width: 560 });
+  if (!arch && ph === 'arrival') actions.push({ text: 'Continue to prediction', primary: true, action: () => { go('prediction', { predSel: r.id }); return true; } });
+  if (!arch && ph === 'prediction') actions.push({ text: 'Continue to departure', primary: true, action: () => { go('departure', { depSel: r.id }); return true; } });
+  const dlg = openDialog({ title: 'Vessel call', html, actions, width: 560 });
+  const then = fn => () => { dlg.close(); fn(); };
+  dlg.element.on('click', '[data-edit]', function () {
+    const k = this.getAttribute('data-edit');
+    then(() => { if (!dbReadyOr()) return; if (k === 'prediction') openEditPrediction(r); else openEditPhase(r, k); })();
+  });
+  dlg.element.on('click', '[data-trail]', () => openAuditTrail(r));
+  dlg.element.on('click', '[data-remove]', then(() => { if (dbReadyOr()) openRemove(r); }));
+  dlg.element.on('click', '[data-restore]', then(() => confirmRestore(r)));
+}
+
+/** Editing, Remove and Restore need the database update; say so instead of failing */
+function dbReadyOr() {
+  if (S.dbReady) return true;
+  openDialog({ title: 'Database update needed', width: 440,
+    html: '<div class="cf-warn"><i class="ti ti-alert-triangle"></i><div>Run <b>migration_teams_edits_archive.sql</b> in Supabase → SQL Editor once, then try again.</div></div>' });
+  return false;
+}
+
+// ── SAVING AN EDIT, REMOVE OR RESTORE ─────────────────────
+// Every change carries remarks + employee ID; the database refuses it otherwise and writes the audit trail.
+// edit_count makes sure nobody overwrites a change that was made on another device in the meantime.
+async function saveChange(r, upd, reason, okMsg) {
+  const payload = Object.assign({}, upd, { edit_reason_input: reason, edit_by_input: S.operator });
+  let saved = false;
+  try {
+    const { data, error } = await window.sb.from('vsr_records').update(payload).eq('id', r.id).eq('edit_count', r.edit_count || 0).select('id');
+    if (error) throw error;
+    saved = !!(data && data.length);
+    if (!saved) toast('Not saved: this record was changed on another device. The latest version is shown now.', 'warning');
+  } catch (e) {
+    toast(/^VSR/.test(e.code || '') ? e.message : 'Not saved: ' + (e.message || e), 'error');
+    return null;
+  }
+  if (saved) toast(okMsg, 'success');
+  await loadRecords(true);
+  if (['records', 'home', 'dashboard'].includes(S.view)) renderView(); else refreshCurrentLists();
+  return saved;
+}
+
+/** Main button of a dialog on/off, with the reason shown next to it */
+function gateDialog(dlg, msgId, msg) {
+  const b = dlg.element.closest('.k-dialog').find('.k-dialog-actions .k-button').last();
+  b.toggleClass('k-disabled', !!msg).prop('disabled', !!msg).attr('aria-disabled', !!msg);
+  $('#' + msgId).text(msg || '');
+}
+
+function openRemove(r) {
+  let busy = false;
+  const dlg = openDialog({
+    title: 'Remove this record?', width: 460,
+    html: `<div class="ep">
+      <div class="dlg-vessel"><i class="ti ti-ship"></i><div>${esc(r.vessel_name)} <span>· ${esc(r.vessel_reference)}</span></div></div>
+      <div>It moves to the Archive. Nothing is deleted.</div>
+      <ul class="ticks"><li><i class="ti ti-check"></i>Taken off Home, Records and Dashboard scores</li><li><i class="ti ti-check"></i>All entries and the audit trail are kept</li><li><i class="ti ti-check"></i>Can be restored from the Archive</li></ul>
+      <div class="fld"><label class="k-label fld-label" for="rm-why">Remarks <span class="req">(required)</span></label><textarea id="rm-why"></textarea></div>
+      <div class="gate" id="rm-gate" role="status"></div></div>`,
+    actions: [{ text: 'Cancel' }, { text: 'Move to Archive', primary: true, action: () => {
+      const why = $('#rm-why').val().trim();
+      if (!why || busy) return false;
+      busy = true; gateDialog(dlg, 'rm-gate', 'Saving…');
+      saveChange(r, { archived_at: new Date().toISOString() }, why, `${r.vessel_reference} moved to the Archive`).then(x => { busy = false; if (x === null) gateDialog(dlg, 'rm-gate', ''); else dlg.close(); });
+      return false;
+    } }]
+  });
+  $('#rm-why').kendoTextArea({ rows: 3, maxLength: 500, size: 'large', resize: 'vertical', placeholder: 'Why is this being removed?' });
+  const gate = () => gateDialog(dlg, 'rm-gate', $('#rm-why').val().trim() ? '' : 'Write remarks to continue');
+  $('#rm-why').on('input', gate); gate();
+}
+
+function confirmRestore(r) {
+  openDialog({
+    title: 'Restore this record?', width: 440,
+    html: `<div class="dlg-sum"><div class="dlg-vessel"><i class="ti ti-ship"></i><div>${esc(r.vessel_name)} <span>· ${esc(r.vessel_reference)}</span></div></div>
+      <p class="dlg-p">It goes back to Records and the Dashboard, with all its entries. The restore is logged in the audit trail.</p></div>`,
+    actions: [{ text: 'Cancel' }, { text: 'Restore', primary: true, action: () => { saveChange(r, { archived_at: null }, 'Restored from the Archive', `${r.vessel_reference} restored`); return true; } }]
+  });
+}
+
+// ── EDIT A SAVED ARRIVAL OR DEPARTURE ─────────────────────
+let EE = null;   // { phase, r, w, dlg, orig }
+const EDIT_TIMES = {
+  arrival:   [['ea-fl', 'First line', 'first_line_at', 'first_line_time'], ['ea-rtw', 'RTW', 'rtw_at', 'rtw_time'], ['ea-fli', 'First lift', 'first_lift_at', 'first_lift_time']],
+  departure: [['ed-ll', 'Actual last lift', 'actual_last_lift_at', 'actual_last_lift_time'], ['ed-po', 'Pilot onboard', 'pilot_onboard_at', 'actual_pilot_onboard_time'],
+              ['ed-srt', 'Actual SRT', 'actual_srt_at', 'actual_srt_time'], ['ed-line', 'Last line', 'last_line_at', 'last_line_time']]
+};
+const editGroup = phase => phase === 'arrival' ? 'earr' : 'edep';
+
+function openEditPhase(r, phase) {
+  const T = EDIT_TIMES[phase], p = phase === 'arrival' ? 'ea' : 'ed';
+  // Saved date-time of each field (older rows have no dates: place each time nearest the previous one)
+  const orig = {}; let anchor = null;
+  T.forEach(([id, , at, hm]) => { orig[id] = recAt(r, at, hm, anchor || undefined); anchor = orig[id] || anchor; });
+  EE = { phase, r, w: {}, orig };
+  const team = phase === 'arrival' ? r.arrival_team : r.departure_team;
+  const dlg = EE.dlg = openDialog({
+    title: `Edit ${phase} · ${r.vessel_name}`, width: 600, cls: 'ep-dialog',
+    html: `<div class="ep">
+      ${phase === 'arrival' ? `<div class="grid g2 ep-id">
+        <div class="fld"><label class="k-label fld-label" for="ea-ref">Vessel reference</label><input id="ea-ref" /><div class="fld-msg" id="ea-ref-msg"></div></div>
+        <div class="fld"><label class="k-label fld-label" for="ea-vessel">Vessel name</label><input id="ea-vessel" /><div class="fld-msg" id="ea-vessel-msg"></div></div></div>` : ''}
+      <div class="grid g2">${T.map(([id, l]) => timeField(id, l)).join('')}</div>
+      <div class="fld"><label class="k-label fld-label" for="${p}-rem">${phase === 'arrival' ? 'Arrival' : 'Departure'} remarks</label><textarea id="${p}-rem"></textarea><div class="fld-msg" id="${p}-rem-msg"></div></div>
+      <div class="fld why"><label class="k-label fld-label" for="${p}-why">Edit remarks <span class="req">(required)</span></label><textarea id="${p}-why"></textarea></div>
+      <div class="cf-note"><i class="ti ti-info-circle"></i><div>Results are recalculated. The score stays with ${teamName(team)}, who made the original entry.</div></div>
+      <div class="gate" id="${p}-gate" role="status"></div></div>`,
+    actions: [{ text: 'Cancel' }, { text: 'Review changes', primary: true, action: () => { reviewEdit(); return false; } }]
+  });
+  const me = EE;
+  dlg.bind('close', () => { T.forEach(([id]) => { delete DTW[id]; delete DT[id]; }); closeDatePop(); if (EE === me) EE = null; });
+  const on = () => evalEdit();
+  if (phase === 'arrival') {
+    EE.w.ref = $('#ea-ref').kendoTextBox({ size: 'large', value: r.vessel_reference }).data('kendoTextBox');
+    EE.w.vessel = $('#ea-vessel').kendoTextBox({ size: 'large', value: r.vessel_name }).data('kendoTextBox');
+    $('#ea-ref, #ea-vessel').attr({ autocomplete: 'off', autocapitalize: 'characters', spellcheck: 'false' }).on('input', function () { upperInput(this); on(); });
+  }
+  DT_GROUPS[editGroup(phase)].forEach(id => { DT[id] = { date: ymd(orig[id] || new Date()), manual: true }; });
+  T.forEach(([id]) => { EE.w[id] = initTimePicker(id, orig[id] ? toHM(orig[id]) : null, on); });
+  $(`#${p}-rem`).val(r[phase + '_remarks'] || '').kendoTextArea({ rows: 2, maxLength: 500, size: 'large', resize: 'vertical' });
+  $(`#${p}-why`).kendoTextArea({ rows: 2, maxLength: 500, size: 'large', resize: 'vertical', placeholder: 'Why is this being changed?' });
+  $(`#${p}-rem, #${p}-why`).on('input', on);
+  dlg.element.on('click', '[data-dchip]', function (e) { e.stopPropagation(); openDatePop(this.getAttribute('data-dchip'), this); });
+  evalEdit();
+}
+
+/** Reads the open edit form: { upd, changed, why } when it can be reviewed, else null (and says why) */
+function evalEdit() {
+  if (!EE) return null;
+  const { phase, r, w, orig, dlg } = EE, T = EDIT_TIMES[phase], p = phase === 'arrival' ? 'ea' : 'ed', g = editGroup(phase);
+  // A field keeps its saved date until its time is changed; then the date follows the field before it
+  T.forEach(([id], i) => {
+    const st = DT[id], hm = readTime(w[id]).hm, o = orig[id];
+    if (!st || st.user) return;
+    if (o && hm === toHM(o)) { st.date = ymd(o); st.manual = true; }
+    else if (i === 0) { if (hm) st.date = nearestDate(hm, o || new Date(r.created_at)); st.manual = true; }
+    else st.manual = false;
+  });
+  dtSync(g);
+  let err = '';
+  const fail = (id, m) => { setMsg(id, m, 'error'); err = err || m; };
+  const v = {};
+  T.forEach(([id, l]) => { const t = readTime(w[id]); setMsg(id, ''); if (!t.hm) fail(id, t.bad ? 'Enter time as HH:mm' : l + ' is required'); else v[id] = readDT(id); });
+  const rem = String($(`#${p}-rem`).val() || '').trim(), why = String($(`#${p}-why`).val() || '').trim();
+  setMsg(p + '-rem', ''); if (!rem) fail(p + '-rem', (phase === 'arrival' ? 'Arrival' : 'Departure') + ' remarks cannot be empty');
+  const upd = {};
+  if (phase === 'arrival') {
+    const ref = String($('#ea-ref').val() || '').trim().toUpperCase(), name = String($('#ea-vessel').val() || '').trim().toUpperCase();
+    setMsg('ea-ref', ''); setMsg('ea-vessel', '');
+    // Compare only when touched, so an old record that already shares a reference can still be edited
+    if (!ref) fail('ea-ref', 'Vessel reference is required');
+    else if (refKey(ref) !== refKey(r.vessel_reference) && findRef(ref, r.id)) fail('ea-ref', `${ref} is already in the system`);
+    if (!name) fail('ea-vessel', 'Vessel name is required');
+    Object.assign(upd, { vessel_reference: ref, vessel_name: name });
+  }
+  if (!err && phase === 'arrival') {
+    const A = v['ea-fl'], B = v['ea-rtw'], C = v['ea-fli'];
+    if (B.dt < A.dt) fail('ea-rtw', 'RTW cannot be earlier than First line');
+    else {
+      const q = diffMin(B.dt, C.dt);
+      if (q < 0) setMsg('ea-fli', 'Before RTW: will be flagged ABNORMAL', 'warn');
+      Object.assign(upd, { quick_start_minutes: q, quick_start_class: classifyQS(q) });
+      if (r.actual_last_lift_time) { const i = q + (+r.quick_sail_minutes || 0); Object.assign(upd, { total_idle_minutes: i, total_idle_class: q < 0 ? ABN : classify(i, TARGET.idle) }); }
+    }
+  }
+  if (!err && phase === 'departure') {
+    const LL = v['ed-ll'], LN = v['ed-line'];
+    if (LN.dt < LL.dt) fail('ed-line', 'Last line cannot be earlier than last lift');
+    else {
+      const srtAt = recAt(r, 'suggested_srt_at', 'suggested_srt', LL.dt), predAt = recAt(r, 'predicted_last_lift_at', 'predicted_last_lift_time', LL.dt);
+      const win = addMin(srtAt, -TARGET.srtWindow), q = diffMin(LL.dt, LN.dt), i = (+r.quick_start_minutes || 0) + q;
+      Object.assign(upd, {
+        srt_class: LL.dt >= win && LL.dt <= srtAt ? 'GOOD' : 'NOT QUALITY', deviation_minutes: diffMin(predAt, LL.dt),
+        quick_sail_minutes: q, quick_sail_class: classify(q, TARGET.qsail),
+        total_idle_minutes: i, total_idle_class: isAbnormalQS(r) ? ABN : classify(i, TARGET.idle)
+      });
+    }
+  }
+  if (!err) T.forEach(([id, , at, hm]) => { upd[hm] = v[id].hm; if (r[at] || !orig[id] || v[id].dt.getTime() !== orig[id].getTime()) upd[at] = v[id].dt.toISOString(); });
+  upd[phase + '_remarks'] = rem;
+  const typed = Object.keys(upd).filter(k => !EDIT_RESULTS.has(k) && !sameVal(r[k], upd[k], k));
+  const changed = Object.keys(upd).filter(k => !sameVal(r[k], upd[k], k));
+  const msg = err || (!typed.length ? 'Change at least one field' : !why ? 'Write edit remarks to continue' : '');
+  gateDialog(dlg, p + '-gate', msg);
+  if (msg) return null;
+  // Nothing typed = nothing recalculated: only send what really changed
+  return { upd: Object.fromEntries(changed.map(k => [k, upd[k]])), changed, why };
+}
+
+function reviewEdit() {
+  const e = evalEdit();
+  if (!e) return;
+  const { r, phase, dlg } = EE;
+  confirmEdit(r, phase, e.upd, e.changed, e.why, dlg);
+}
+
+/** Before / after table, then save. Shared by all three phases. */
+function confirmEdit(r, phase, upd, changed, why, editDlg) {
+  let busy = false;
+  const d = openDialog({
+    title: 'Check your changes', width: 540,
+    html: `<div class="dlg-sum">
+      <div class="dlg-vessel"><i class="ti ti-ship"></i><div>${esc(r.vessel_name)} <span>· ${esc(r.vessel_reference)}</span></div></div>
+      ${diffTable(diffKeys(changed).map(k => [k, r[k], upd[k]]))}
+      ${cfSec('Audit trail entry')}
+      ${cfKV('Edited by', esc(S.operator), S.team === undefined ? '' : teamChip(S.team))}
+      ${cfRem(why)}
+      <p class="dlg-p muted">The score stays with ${teamName(r[phase + '_team'])}, who made the original entry.</p>
+    </div>`,
+    actions: [{ text: 'Back' }, { text: 'Save edit', primary: true, action: () => {
+      if (busy) return false;
+      busy = true;
+      saveChange(r, upd, why, `${phase[0].toUpperCase() + phase.slice(1)} updated · ${upd.vessel_name || r.vessel_name}`).then(ok => {
+        busy = false; d.close();
+        if (ok === null) return;                        // refused or offline: the form stays open with what was typed
+        editDlg.close();
+        const fresh = S.records.find(x => x.id === r.id);
+        if (fresh) openRecord(fresh);
+      });
+      return false;
+    } }]
+  });
 }
 
 // ── EDIT SAVED PREDICTION (audit-controlled) ──────────────
@@ -1650,9 +2113,25 @@ const AUDIT_LABELS = {
   predicted_last_lift_time: 'Predicted last lift', suggested_srt: 'Recommended SRT',
   predicted_last_lift_at: 'Predicted last lift (date-time)', suggested_srt_at: 'Recommended SRT (date-time)',
   prediction_remarks: 'Prediction remarks',
+  vessel_name: 'Vessel name', vessel_reference: 'Vessel reference',
+  first_line_time: 'First line', rtw_time: 'RTW', first_lift_time: 'First lift',
+  first_line_at: 'First line (date-time)', rtw_at: 'RTW (date-time)', first_lift_at: 'First lift (date-time)', arrival_remarks: 'Arrival remarks',
+  quick_start_minutes: 'Quick Start (min)', quick_start_class: 'Quick Start result',
+  actual_last_lift_time: 'Actual last lift', actual_pilot_onboard_time: 'Pilot onboard', actual_srt_time: 'Actual SRT', last_line_time: 'Last line',
+  actual_last_lift_at: 'Actual last lift (date-time)', pilot_onboard_at: 'Pilot onboard (date-time)', actual_srt_at: 'Actual SRT (date-time)', last_line_at: 'Last line (date-time)',
+  departure_remarks: 'Departure remarks', quick_sail_minutes: 'Quick Sail (min)', quick_sail_class: 'Quick Sail result',
+  total_idle_minutes: 'Total Idle (min)', total_idle_class: 'Total Idle result',
   srt_window_start: 'SRT window start', srt_window_end: 'SRT window end', srt_class: 'SRT result', deviation_minutes: 'LL deviation (min)'
 };
-const DIFF_SHOW = ['qc_number', 'cmph', 'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'total_min', 'predicted_last_lift_time', 'suggested_srt', 'prediction_remarks', 'srt_class', 'deviation_minutes'];
+const DIFF_HIDE = ['qc_model', 'qc_speed', 'container_min', 'gantry_min', 'buffer_min'];
+/** Results worked out by the app (a change here alone is not something the user typed) */
+const EDIT_RESULTS = new Set(['quick_start_minutes', 'quick_start_class', 'quick_sail_minutes', 'quick_sail_class', 'total_idle_minutes', 'total_idle_class', 'srt_class', 'deviation_minutes', 'srt_window_start', 'srt_window_end']);
+/** A date-time column is shown through its HH:mm twin, unless only the date changed */
+const AT_TWIN = { predicted_last_lift_at: 'predicted_last_lift_time', suggested_srt_at: 'suggested_srt', first_line_at: 'first_line_time', rtw_at: 'rtw_time', first_lift_at: 'first_lift_time',
+  actual_last_lift_at: 'actual_last_lift_time', pilot_onboard_at: 'actual_pilot_onboard_time', actual_srt_at: 'actual_srt_time', last_line_at: 'last_line_time' };
+const LABEL_ORDER = Object.keys(AUDIT_LABELS);
+const diffKeys = keys => keys.filter(k => !(AT_TWIN[k] && keys.includes(AT_TWIN[k])) && !DIFF_HIDE.includes(k))
+  .sort((a, b) => EDIT_RESULTS.has(a) - EDIT_RESULTS.has(b) || LABEL_ORDER.indexOf(a) - LABEL_ORDER.indexOf(b));
 
 function auditVal(k, v) {
   if (v === null || v === undefined || v === '') return '—';
@@ -1660,10 +2139,12 @@ function auditVal(k, v) {
   if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(1);
   return String(v);
 }
-function sameVal(a, b) {
+const TEXT_COLS = /^(vessel_|qc_number)|_remarks$/;
+function sameVal(a, b, k) {
   const empty = x => x === null || x === undefined || x === '';
   if (empty(a) && empty(b)) return true;
   if (empty(a) || empty(b)) return false;
+  if (k && TEXT_COLS.test(k)) return String(a) === String(b);
   if (typeof a !== 'boolean' && !isNaN(+a) && !isNaN(+b) && !/:/.test(String(a))) return Math.abs(+a - +b) < 1e-6;
   if (/T\d\d:/.test(String(a)) && /T\d\d:/.test(String(b))) return Math.abs(Date.parse(a) - Date.parse(b)) < 1000;
   return String(a) === String(b);
@@ -1688,7 +2169,7 @@ function openEditPrediction(r) {
     : fmtDT(addMin(recAt(r, 'predicted_last_lift_at', 'predicted_last_lift_time'), -Math.round(+r.total_min || 0)));
   const html = `<div class="ep">
     <div class="cf-note"><i class="ti ti-info-circle"></i><div>Recalculated from the original prediction time <b>${esc(madeAt)}</b> — not from now.
-      Every edit is marked on the record and logged in the audit trail with your ID and reason.</div></div>
+      The score stays with ${teamName(r.prediction_team)}, who made the original entry.</div></div>
     ${r.actual_last_lift_time ? `<div class="cf-warn"><i class="ti ti-alert-triangle"></i><div>This vessel call is completed. SRT compliance and LL deviation will be re-evaluated against the actual last lift (<b>${esc(r.actual_last_lift_time)}</b>).</div></div>` : ''}
     <div class="grid g2">
       <div class="fld"><label class="k-label fld-label" for="e-qc">Last crane (QC) <span class="req">*</span></label><input id="e-qc" /></div>
@@ -1699,7 +2180,8 @@ function openEditPrediction(r) {
     </div>
     <div class="ep-prev" id="e-prev"></div>
     <div class="fld"><label class="k-label fld-label" for="e-rem">Prediction remarks</label><textarea id="e-rem"></textarea></div>
-    <div class="fld"><label class="k-label fld-label" for="e-reason">Reason for edit <span class="req">* recorded in audit trail</span></label><textarea id="e-reason"></textarea><div class="fld-msg" id="e-reason-msg"></div></div>
+    <div class="fld"><label class="k-label fld-label" for="e-reason">Edit remarks <span class="req">(required)</span></label><textarea id="e-reason"></textarea></div>
+    <div class="gate" id="e-gate" role="status"></div>
   </div>`;
   const dlg = openDialog({
     title: `Edit prediction · ${r.vessel_name}`,
@@ -1728,8 +2210,8 @@ function openEditPrediction(r) {
     $('#e-' + f.id).on('input', () => editPreview());
   });
   w.rem = $('#e-rem').kendoTextArea({ rows: 2, maxLength: 500, size: 'medium', value: r.prediction_remarks || '', resize: 'vertical' }).data('kendoTextArea');
-  w.reason = $('#e-reason').kendoTextArea({ rows: 2, maxLength: 500, size: 'medium', resize: 'vertical', placeholder: 'e.g. Wrong QC selected; workload corrected after stowage update' }).data('kendoTextArea');
-  $('#e-reason').on('input', () => setMsg('e-reason', ''));
+  w.reason = $('#e-reason').kendoTextArea({ rows: 2, maxLength: 500, size: 'medium', resize: 'vertical', placeholder: 'Why is this being changed?' }).data('kendoTextArea');
+  $('#e-reason, #e-rem').on('input', () => gatePrediction());
   editPreview();
 }
 
@@ -1748,7 +2230,7 @@ function editBuild() {
     f1: f.f1, f2: f.f2, f3: f.f3, f4: f.f4, f5: f.f5, f6: f.f6, f7: f.f7, f8: f.f8,
     container_min: res.containerMin, gantry_min: res.gantryMin, buffer_min: res.bufferMin, total_min: res.totalMin,
     predicted_last_lift_time: t.llHM, suggested_srt: t.srtHM,
-    prediction_remarks: String(w.rem.value() || '').trim()
+    prediction_remarks: String($('#e-rem').val() || '').trim()
   };
   // keep the full date-time columns in step when the record has them
   if (r.predicted_last_lift_at || r.prediction_base_at) upd.predicted_last_lift_at = t.ll.toISOString();
@@ -1761,12 +2243,22 @@ function editBuild() {
       deviation_minutes: diffMin(t.ll, act)
     });
   }
-  const changed = Object.keys(upd).filter(k => !sameVal(r[k], upd[k]));
+  const changed = Object.keys(upd).filter(k => !sameVal(r[k], upd[k], k));
   return { upd, changed, t, res };
+}
+
+function gatePrediction() {
+  if (!EP || !EP.dlg) return null;
+  const b = editBuild(), why = String($('#e-reason').val() || '').trim();
+  const load = b && WORKLOAD.some(f => b.upd[f.id] > 0);
+  const msg = !b ? 'Select a crane and enter CMPH' : !load ? 'Enter the remaining workload' : !b.changed.length ? 'Change at least one field' : !why ? 'Write edit remarks to continue' : '';
+  gateDialog(EP.dlg, 'e-gate', msg);
+  return msg ? null : { b, why };
 }
 
 function editPreview() {
   if (!EP) return;
+  if (EP.w.reason) gatePrediction();
   const box = $('#e-prev');
   const b = editBuild();
   if (!b) { box.html('<div class="res-empty sm"><i class="ti ti-hourglass-empty"></i><div>Select a crane and enter CMPH to preview.</div></div>'); return; }
@@ -1781,30 +2273,10 @@ function editPreview() {
 }
 
 function reviewEditPrediction() {
-  const r = EP.r;
-  const b = editBuild();
-  if (!b) { toast('Select a crane and enter CMPH.', 'warning'); return; }
-  if (!b.changed.length) { toast('Nothing has changed — there is no edit to save.', 'info'); return; }
-  const reason = String(EP.w.reason.value() || '').trim();
-  if (!reason) { setMsg('e-reason', 'A reason is required for every edit', 'error'); toast('Please enter the reason for this edit.', 'warning'); EP.w.reason.focus(); return; }
-  const shown = DIFF_SHOW.filter(k => b.changed.includes(k));
-  openDialog({
-    title: 'Confirm prediction edit',
-    width: 540,
-    html: `<div class="dlg-sum">
-      <div class="dlg-vessel"><i class="ti ti-ship"></i>${esc(r.vessel_name)} <span>· ${esc(r.vessel_reference)}</span></div>
-      <p class="dlg-p muted">These changes will be saved and logged in the audit trail. Tap <b>Edit</b> to go back.</p>
-      ${diffTable(shown.map(k => [k, r[k], b.upd[k]]))}
-      ${cfSec('Audit entry')}
-      ${cfKV('Edited by', esc(S.operator))}
-      ${cfKV('Edit no.', String((+r.prediction_edit_count || 0) + 1))}
-      ${cfRem(reason)}
-    </div>`,
-    actions: [
-      { text: 'Edit' },
-      { text: 'Save edit', primary: true, action: () => { saveEditPrediction(r, b.upd, reason); return true; } }
-    ]
-  });
+  const g = gatePrediction();
+  if (!g) return;
+  const upd = Object.fromEntries(g.b.changed.map(k => [k, g.b.upd[k]]));
+  confirmEdit(EP.r, 'prediction', upd, g.b.changed, g.why, EP.dlg);
 }
 
 function diffTable(rows) {
@@ -1814,29 +2286,6 @@ function diffTable(rows) {
   </table></div>`;
 }
 
-async function saveEditPrediction(r, upd, reason) {
-  const payload = Object.assign({}, upd, { edit_reason_input: reason, edit_by_input: S.operator });
-  try {
-    const { error } = await window.sb.from('vsr_records').update(payload).eq('id', r.id);
-    if (error) throw error;
-  } catch (e) {
-    const missing = e && (e.code === 'PGRST204' || /column|schema cache/i.test(e.message || ''));
-    if (missing) openDialog({
-      title: 'Audit control not set up', width: 440,
-      html: `<div class="cf-warn"><i class="ti ti-alert-triangle"></i><div>The edit was <b>not saved</b>. Run <b>migration_prediction_audit.sql</b> in Supabase → SQL Editor once, then try again.</div></div>`
-    });
-    else toast('Edit failed: ' + (e.message || e), 'error');
-    return;
-  }
-  if (EP && EP.dlg) EP.dlg.close();
-  EP = null;
-  toast(`Prediction updated · ${r.vessel_name} — logged in audit trail`, 'success');
-  await loadRecords(true);
-  refreshCurrentLists();
-  const fresh = S.records.find(x => x.id === r.id);
-  if (fresh) openRecord(fresh);
-}
-
 async function openAuditTrail(r) {
   let rows = [], err = null;
   try {
@@ -1844,23 +2293,21 @@ async function openAuditTrail(r) {
     if (error) throw error;
     rows = data || [];
   } catch (e) { err = e; }
-  const n = rows.length;
+  const ACT = { arrival_edit: 'Arrival edited', prediction_edit: 'Prediction edited', departure_edit: 'Departure edited', record_edit: 'Record edited', archive: 'Removed to the Archive', restore: 'Restored from the Archive' };
   const body = err
-    ? `<div class="cf-warn"><i class="ti ti-alert-triangle"></i><div>Couldn't load the audit trail: ${esc(err.message || err)}<br>Run migration_prediction_audit.sql in Supabase if you haven't yet.</div></div>`
-    : !n ? emptyState('ti-history', 'No edits logged', 'This prediction has not been edited.')
-    : rows.map((a, i) => {
-        const ch = a.changes || {};
-        const twin = { predicted_last_lift_at: 'predicted_last_lift_time', suggested_srt_at: 'suggested_srt' };
-        const keys = Object.keys(ch).filter(k => !(twin[k] && ch[twin[k]]));   // date-time shown via its HH:mm twin
+    ? `<div class="cf-warn"><i class="ti ti-alert-triangle"></i><div>Couldn't load the audit trail: ${esc(err.message || err)}</div></div>`
+    : !rows.length ? emptyState('ti-history', 'No edits logged', 'This record has not been edited.')
+    : rows.map(a => {
+        const ch = a.changes || {}, keys = diffKeys(Object.keys(ch));
         return `<div class="audit-entry">
-          <div class="ae-h"><b>Edit #${n - i}</b><span>${esc(a.edited_by || '')} · ${esc(fmtDateTime(a.edited_at))}</span></div>
+          <div class="ae-h"><b>${ACT[a.action] || 'Edited'}</b><span>${a.edited_team !== undefined ? teamChip(a.edited_team) + ' ' : ''}${esc(a.edited_by || '')} · ${esc(fmtDateTime(a.edited_at))}</span></div>
           <div class="d-rem"><i class="ti ti-message-2"></i>${esc(a.reason || '—')}</div>
-          ${diffTable(keys.map(k => [k, ch[k] && ch[k].old, ch[k] && ch[k].new]))}
+          ${keys.length ? diffTable(keys.map(k => [k, ch[k] && ch[k].old, ch[k] && ch[k].new])) : ''}
         </div>`;
       }).join('');
   openDialog({
     title: `Audit trail · ${r.vessel_name}`, width: 600,
-    html: `<p class="dlg-p muted">${esc(r.vessel_reference)} · original prediction by ${esc(r.prediction_operator || '—')}. Entries are written by the database and cannot be changed from the app.</p>${body}`
+    html: `<p class="dlg-p muted">${esc(r.vessel_reference)}. Entries are written by the database and cannot be changed from the app.</p>${body}`
   });
 }
 
@@ -1872,7 +2319,9 @@ function dashBase() {
   return base;
 }
 
-function metricSet(base) {
+/** Scores for one team (or 'all'). Each metric counts for the team that entered the phase behind it. */
+function metricSet(base, team) {
+  const mine = key => r => !team || team === 'all' || teamKey(r[key]) === team;
   const done = base.filter(r => r.actual_last_lift_time);
   const m = (list, clsKey, minKey) => {
     const all = list.filter(r => r[clsKey]);
@@ -1881,14 +2330,32 @@ function metricSet(base) {
     return { good, total: all.length, rate: all.length ? Math.round(good / all.length * 100) : null, avg: vals.length ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length) : null };
   };
   const normal = list => list.filter(r => !isAbnormalQS(r));
+  const arr = base.filter(mine('arrival_team')), dep = done.filter(mine('departure_team'));
   return {
-    done,
-    abnormal: base.filter(isAbnormalQS).length,
-    srt: m(done, 'srt_class'),
-    idle: m(normal(done), 'total_idle_class', 'total_idle_minutes'),
-    qs: m(normal(base), 'quick_start_class', 'quick_start_minutes'),
-    qsail: m(done, 'quick_sail_class', 'quick_sail_minutes')
+    done: done.filter(r => mine('arrival_team')(r) || mine('prediction_team')(r) || mine('departure_team')(r)),
+    abnormal: base.filter(r => isAbnormalQS(r) && (mine('arrival_team')(r) || (r.actual_last_lift_time && mine('departure_team')(r)))).length,
+    entries: [arr.length, base.filter(r => r.predicted_last_lift_time).filter(mine('prediction_team')).length, dep.length],
+    srt: m(done.filter(mine('prediction_team')), 'srt_class'),
+    idle: m(normal(dep), 'total_idle_class', 'total_idle_minutes'),
+    qs: m(normal(arr), 'quick_start_class', 'quick_start_minutes'),
+    qsail: m(dep, 'quick_sail_class', 'quick_sail_minutes')
   };
+}
+
+const TEAM_METRICS = [['srt', 'SRT compliance', 'prediction team'], ['idle', 'Total idle', 'departure team'], ['qs', 'Quick Start', 'arrival team'], ['qsail', 'Quick Sail', 'departure team']];
+function teamCards(base, cur) {
+  const by = Object.fromEntries(TEAMS.concat('N').map(k => [k, metricSet(base, k)]));
+  const bar = (k, m) => `<div class="tb-row ${cur === 'all' || cur === k ? '' : 'dim'}" title="${m.total ? `Team ${k}: ${m.good} GOOD of ${m.total}` : `Team ${k}: no entries`}">${teamChip(k)}
+    <div class="tb-bar"><div style="width:${m.rate || 0}%"></div><i style="left:${TARGET.rate}%"></i></div><b>${m.rate == null ? '—' : m.rate + '%'}</b><span>${m.total ? `${m.good}/${m.total}${m.avg != null ? `, avg ${m.avg}m` : ''}` : 'no entries'}</span></div>`;
+  return `<section class="card" id="team-card">
+    <h2 class="card-t"><i class="ti ti-users"></i>Team comparison, % GOOD <span class="card-hint">black line = ${TARGET.rate}% target</span></h2>
+    <div class="tb-grid">${TEAM_METRICS.map(([k, t, who]) => `<div class="tb"><h3>${t} <span>${who}</span></h3>${TEAMS.map(x => bar(x, by[x][k])).join('')}</div>`).join('')}</div>
+  </section>
+  <section class="card">
+    <h2 class="card-t"><i class="ti ti-list-numbers"></i>Entries by team</h2>
+    <div class="table-wrap"><table class="k-table k-table-md ent-table"><thead class="k-table-thead"><tr class="k-table-row">${['Team', 'Arrival', 'Prediction', 'Departure', 'All'].map(h => `<th class="k-table-th">${h}</th>`).join('')}</tr></thead>
+    <tbody class="k-table-tbody">${TEAMS.concat('N').map(k => { const e = by[k].entries; return `<tr class="k-table-row"><td class="k-table-td"><span class="tm-l">${teamChip(k)}${teamName(k)}</span></td>${e.map(n => `<td class="k-table-td">${n}</td>`).join('')}<td class="k-table-td"><b>${e[0] + e[1] + e[2]}</b></td></tr>`; }).join('')}</tbody></table></div>
+  </section>`;
 }
 
 function renderDashboard(v) {
@@ -1899,7 +2366,7 @@ function renderDashboard(v) {
   if (S.weekFilter !== 'all' && !weekKeys.includes(S.weekFilter)) S.weekFilter = 'all';
 
   const base = dashBase();
-  const M = metricSet(base);
+  const T = S.teamFilter, M = metricSet(base, T);
   const inProg = base.filter(r => phaseOf(r) !== 'completed').length;
 
   v.html(`
@@ -1907,17 +2374,17 @@ function renderDashboard(v) {
     <div class="dash-tools">
       <div class="fld"><label class="k-label fld-label" for="f-month">Month</label><input id="f-month" /></div>
       <div class="fld"><label class="k-label fld-label" for="f-week">Workweek (Mon–Sun)</label><input id="f-week" /></div>
+      <div class="fld dash-team"><span class="k-label fld-label">Team</span>${teamSeg('f-team', T)}</div>
       <div class="dash-act">
-        <button id="f-reset" class="link-btn" ${S.monthFilter === 'all' && S.weekFilter === 'all' ? 'hidden' : ''}><i class="ti ti-filter-off"></i> Reset</button>
+        <button id="f-reset" class="link-btn" ${S.monthFilter === 'all' && S.weekFilter === 'all' && T === 'all' ? 'hidden' : ''}><i class="ti ti-filter-off"></i> Reset</button>
         <button id="csv-btn"><i class="ti ti-file-spreadsheet"></i>&nbsp;Export CSV</button>
       </div>
     </div>
   </section>
 
   <div class="summary">
-    <div><span>Vessel calls</span><b>${base.length}</b></div>
-    <div><span>Completed</span><b>${M.done.length}</b></div>
-    <div><span>In progress</span><b>${inProg}</b></div>
+    ${(T === 'all' ? [['Vessel calls', base.length], ['Completed', M.done.length], ['In progress', inProg]] : [['Arrival entries', M.entries[0]], ['Prediction entries', M.entries[1]], ['Departure entries', M.entries[2]]])
+      .map(([l, n]) => `<div><span>${l}</span><b>${n}</b></div>`).join('')}
     <div><span>Avg total idle</span><b>${M.idle.avg != null ? M.idle.avg + '<small>min</small>' : '—'}</b></div>
   </div>
   ${M.abnormal ? `<div class="abn-note"><i class="ti ti-alert-octagon"></i><b>${M.abnormal}</b> abnormal Quick Start${M.abnormal > 1 ? 's' : ''} (First Lift before RTW) excluded from the Quick Start and Total Idle scores.</div>` : ''}
@@ -1929,6 +2396,7 @@ function renderDashboard(v) {
     ${donutCard('ch-qsail', 'Quick Sail', M.qsail, `Last Line − Last Lift ≤ ${TARGET.qsail} min`, TARGET.qsail)}
   </div>
 
+  ${S.dbReady ? teamCards(base, T) : ''}
   ${!M.done.length ? `<section class="card">${emptyState('ti-chart-bar', 'No completed vessel calls in this period', 'Charts and the records table fill in once departures are recorded.')}</section>` : `
   <section class="card">
     <h2 class="card-t"><i class="ti ti-chart-bar"></i>Quick Start vs Quick Sail <span class="card-hint">last 10 completed</span></h2>
@@ -1940,7 +2408,7 @@ function renderDashboard(v) {
       <table class="k-table k-table-md dash-table">
         <thead class="k-table-thead"><tr class="k-table-row">
           <th class="k-table-th">Date</th><th class="k-table-th">Vessel</th><th class="k-table-th">QC</th>
-          <th class="k-table-th num">Q.Start</th><th class="k-table-th num">Q.Sail</th><th class="k-table-th num">Idle</th><th class="k-table-th">SRT</th>
+          <th class="k-table-th num">Q.Start</th><th class="k-table-th num">Q.Sail</th><th class="k-table-th num">Idle</th><th class="k-table-th">SRT</th><th class="k-table-th">Entered by team</th>
         </tr></thead>
         <tbody class="k-table-tbody">${M.done.slice(0, 30).map(r => `<tr class="k-table-row" data-id="${esc(r.id)}">
           <td class="k-table-td mono">${esc(new Date(r.created_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }))}</td>
@@ -1950,6 +2418,7 @@ function renderDashboard(v) {
           <td class="k-table-td num">${miniChip('', r.quick_sail_minutes, r.quick_sail_class)}</td>
           <td class="k-table-td num">${miniChip('', r.total_idle_minutes, isAbnormalQS(r) ? ABN : r.total_idle_class)}</td>
           <td class="k-table-td">${badge(r.srt_class, r.srt_class === 'GOOD' ? 'GOOD' : 'NQ')}</td>
+          <td class="k-table-td">${phaseTrack(r)}</td>
         </tr>`).join('')}</tbody>
       </table>
     </div>
@@ -1965,7 +2434,8 @@ function renderDashboard(v) {
     dataTextField: 't', dataValueField: 'v', value: S.weekFilter, size: 'large',
     change() { S.weekFilter = this.value(); renderView(); }
   }).data('kendoDropDownList');
-  $('#f-reset').on('click', () => { S.monthFilter = 'all'; S.weekFilter = 'all'; renderView(); });
+  $('#f-reset').on('click', () => { S.monthFilter = 'all'; S.weekFilter = 'all'; S.teamFilter = 'all'; renderView(); });
+  $('#f-team').on('click', 'button', function () { S.teamFilter = this.getAttribute('data-team'); renderView(); });
   kButton('#csv-btn', { themeColor: 'primary', fillMode: 'outline' }).bind('click', downloadReport);
   v.on('click', '.dash-table tbody tr', function () { const r = S.records.find(x => x.id === this.getAttribute('data-id')); if (r) openRecord(r); });
 
@@ -2038,8 +2508,13 @@ function drawDashCharts(M) {
 // ── CSV EXPORT ────────────────────────────────────────────
 const csvDT = v => { if (!v) return ''; const d = new Date(v); return ymd(d) + ' ' + toHM(d); };
 function downloadReport() {
-  const done = dashBase().filter(r => r.actual_last_lift_time);
+  const done = metricSet(dashBase(), S.teamFilter).done;
   if (!done.length) { toast('No completed records to export for the selected filter.', 'warning'); return; }
+  const tag = (S.weekFilter !== 'all' ? '_' + S.weekFilter : S.monthFilter !== 'all' ? '_' + S.monthFilter : '') + (S.teamFilter === 'all' ? '' : S.teamFilter === 'N' ? '_NoTeam' : '_Team' + S.teamFilter);
+  exportCSV(done, 'VSR_Report' + tag);
+}
+function exportCSV(done, name) {
+  const tm = v => TEAMS.includes(v) ? v : 'No team';
   const cols = [
     ['id', 'ID'], ['created_at', 'Created At', v => v ? new Date(v).toLocaleString('en-GB') : ''], ['operator_id', 'Operator ID'],
     ['vessel_name', 'Vessel Name'], ['vessel_reference', 'Vessel Reference'],
@@ -2063,7 +2538,10 @@ function downloadReport() {
     ['srt_window_start', 'SRT Window Start'], ['srt_window_end', 'SRT Window End'],
     ['srt_class', 'SRT Class'], ['deviation_minutes', 'LL Deviation (min)'], ['quick_sail_minutes', 'Quick Sail (min)'],
     ['quick_sail_class', 'Quick Sail Class'], ['total_idle_minutes', 'Total Idle (min)'], ['total_idle_class', 'Total Idle Class'],
-    ['departure_remarks', 'Departure Remarks'], ['departure_operator', 'Departure Operator']
+    ['departure_remarks', 'Departure Remarks'], ['departure_operator', 'Departure Operator'],
+    ['arrival_team', 'Arrival Team', tm], ['prediction_team', 'Prediction Team', (v, r) => r.predicted_last_lift_time ? tm(v) : ''], ['departure_team', 'Departure Team', (v, r) => r.actual_last_lift_time ? tm(v) : ''],
+    ['last_edited_by', 'Last Edited By'], ['last_edited_at', 'Last Edited At', csvDT], ['last_edit_reason', 'Last Edit Remarks'],
+    ['archived_by', 'Removed By'], ['archived_at', 'Removed At', csvDT], ['archived_reason', 'Removal Remarks']
   ];
   const cell = v => {
     if (v === null || v === undefined) return '';
@@ -2071,32 +2549,51 @@ function downloadReport() {
     return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   const csv = [cols.map(c => cell(c[1])).join(',')]
-    .concat(done.map(r => cols.map(c => cell(c[2] ? c[2](r[c[0]]) : r[c[0]])).join(',')))
+    .concat(done.map(r => cols.map(c => cell(c[2] ? c[2](r[c[0]], r) : r[c[0]])).join(',')))
     .join('\r\n');
   const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  const tag = S.weekFilter !== 'all' ? '_' + S.weekFilter : S.monthFilter !== 'all' ? '_' + S.monthFilter : '';
-  a.href = url; a.download = `VSR_Report${tag}_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.href = url; a.download = `${name}_${ymd(new Date())}.csv`;
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast(`Exported ${done.length} completed record${done.length > 1 ? 's' : ''}`, 'success');
+  toast(`Exported ${done.length} record${done.length > 1 ? 's' : ''}`, 'success');
 }
 
 // ── GUIDED TOUR (coach marks on the real screen, English / Bahasa Malaysia) ──
 // Starts by itself on an operator's first sign-in; the "?" button in the top bar replays the
 // tour for whichever tab is open. Steps whose target isn't on screen are skipped automatically.
-const TOUR_VERSION = 'v1';
+const TOUR_VERSION = 'v2';
 const tourSeenKey = () => 'ptp_tour_' + TOUR_VERSION + '_' + (S.operator || '_');
 let TL = store.get('ptp_tour_lang') || 'en';
 const T2 = (en, bm) => ({ en, bm });
 
 const TOURS = {
-  arrival: [
+  home: [
     { center: true, icon: 'ti-ship', title: T2('Welcome to VSR', 'Selamat datang ke VSR'),
       body: T2('Each vessel call is recorded in 3 phases: <b>Arrival</b> → <b>Prediction</b> → <b>Departure</b>. This 1-minute guide shows how. You can replay it any time with the <b>?</b> button at the top.',
                'Setiap panggilan kapal direkod dalam 3 fasa: <b>Ketibaan</b> → <b>Ramalan</b> → <b>Berlepas</b>. Panduan 1 minit ini menunjukkan caranya. Ulang bila-bila masa dengan butang <b>?</b> di atas.') },
-    { sel: '#a-vessel', up: '.grid', title: T2('Vessel name & reference', 'Nama & rujukan kapal'),
+    { sel: '.home-grid', alt: '.home-empty', title: T2('Vessels at the wharf', 'Kapal di dermaga'),
+      body: T2('Every vessel with a saved arrival and no departure yet. The next to sail is first. Tap a vessel to open it.',
+               'Semua kapal yang ketibaannya sudah disimpan tetapi belum berlepas. Kapal yang akan berlepas dahulu berada di hadapan. Tekan kapal untuk membukanya.') },
+    { sel: '.home-tiles', title: T2('What the colours mean', 'Maksud warna'),
+      body: T2('Purple: awaiting prediction. Amber: awaiting departure. Red: past SRT and the departure is not recorded.',
+               'Ungu: menunggu ramalan. Kuning: menunggu berlepas. Merah: melepasi SRT dan masa berlepas belum direkod.') },
+    { sel: '.home-stale', alt: '.home-head', title: T2('Open for more than 48 hours', 'Terbuka lebih 48 jam'),
+      body: T2('An unfinished record leaves this page after 48 hours. Tap <b>Review</b> to finish it or remove it to the Archive.',
+               'Rekod yang belum lengkap keluar dari halaman ini selepas 48 jam. Tekan <b>Review</b> untuk melengkapkannya atau memindahkannya ke Arkib.') },
+    { sel: '.tabs', title: T2('The other phases', 'Fasa-fasa lain'),
+      body: T2('The orange numbers show vessels waiting for <b>Prediction</b> or <b>Departure</b>. <b>Records</b> lists every call; <b>Dashboard</b> shows the scores. Tap <b>?</b> on each tab for its own guide.',
+               'Nombor oren menunjukkan kapal yang menunggu <b>Ramalan</b> atau <b>Berlepas</b>. <b>Records</b> menyenaraikan semua panggilan; <b>Dashboard</b> menunjukkan skor. Tekan <b>?</b> di setiap tab untuk panduannya.') }
+  ],
+  arrival: [
+    { sel: '#a-ref', up: '.card', title: T2('Vessel reference comes first', 'Isi rujukan kapal dahulu'),
+      body: T2('Each reference can be used only once. If it is already in the system, the form locks and shows the existing record.',
+               'Setiap rujukan hanya boleh digunakan sekali. Jika sudah ada dalam sistem, borang dikunci dan rekod sedia ada ditunjukkan.') },
+    { sel: '#op-btn', title: T2('Your team', 'Pasukan anda'),
+      body: T2('Your team (A, B or C) comes from your employee ID. An ID not on the roster is saved as <b>No team</b>.',
+               'Pasukan anda (A, B atau C) ditentukan oleh ID pekerja. ID yang tiada dalam jadual disimpan sebagai <b>No team</b>.') },
+    { sel: '#a-vessel', up: '.card', title: T2('Vessel name', 'Nama kapal'),
       body: T2('Type normally — capital letters are automatic. Press <b>Enter</b> to jump to the next box.',
                'Taip seperti biasa — huruf besar automatik. Tekan <b>Enter</b> untuk ke kotak seterusnya.') },
     { sel: '#a-fl', up: '.fld', demo: 'time', title: T2('Type times as 4 digits', 'Taip masa 4 digit'),
@@ -2116,10 +2613,7 @@ const TOURS = {
                'Tekan <b>Calculate</b>. Popup menunjukkan apa yang anda isi: tekan <b>Edit</b> untuk betulkan, atau <b>Calculate &amp; save</b>. Keputusan (Quick Start) dipaparkan <b>selepas</b> disimpan.') },
     { sel: '.draft-note', alt: '#a-save', title: T2('Nothing gets lost', 'Tiada data hilang'),
       body: T2('What you type is kept on this phone as you go. If the app closes or you switch tabs, your entries come back when you return.',
-               'Apa yang anda taip disimpan dalam telefon ini. Jika aplikasi tertutup atau anda tukar tab, data anda kembali semula.') },
-    { sel: '.tabs', title: T2('The other phases', 'Fasa-fasa lain'),
-      body: T2('The orange numbers show vessels waiting for <b>Prediction</b> or <b>Departure</b>. <b>Records</b> lists every call; <b>Dashboard</b> shows the scores. Tap <b>?</b> on each tab for its own guide.',
-               'Nombor oren menunjukkan kapal yang menunggu <b>Ramalan</b> atau <b>Berlepas</b>. <b>Records</b> menyenaraikan semua panggilan; <b>Dashboard</b> menunjukkan skor. Tekan <b>?</b> di setiap tab untuk panduannya.') }
+               'Apa yang anda taip disimpan dalam telefon ini. Jika aplikasi tertutup atau anda tukar tab, data anda kembali semula.') }
   ],
   prediction: [
     { sel: '.pick-fld', title: T2('Find the vessel', 'Cari kapal'),
@@ -2173,14 +2667,28 @@ const TOURS = {
     { sel: '#r-filter', title: T2('Filter by phase', 'Tapis mengikut fasa'),
       body: T2('<b>Predict</b> and <b>Depart</b> show calls still waiting; <b>Done</b> shows completed calls.',
                '<b>Predict</b> dan <b>Depart</b> menunjukkan panggilan yang masih menunggu; <b>Done</b> menunjukkan yang telah lengkap.') },
-    { sel: '.rec-row', title: T2('Open a vessel call', 'Buka panggilan kapal'),
-      body: T2('Tap a row for full details. A saved prediction can be corrected with <b>Edit prediction</b> — a reason is required and every change is kept in the <b>Audit trail</b>.',
-               'Tekan baris untuk butiran penuh. Ramalan yang disimpan boleh dibetulkan dengan <b>Edit prediction</b> — sebab wajib diberi dan setiap perubahan disimpan dalam <b>Audit trail</b>.') }
+    { sel: '#r-team', title: T2('Grouped by team', 'Dikumpul mengikut pasukan'),
+      body: T2('Records are grouped by the team that entered the arrival. Tap <b>A</b>, <b>B</b> or <b>C</b> to see one team.',
+               'Rekod dikumpulkan mengikut pasukan yang mengisi ketibaan. Tekan <b>A</b>, <b>B</b> atau <b>C</b> untuk melihat satu pasukan.') },
+    { sel: '.rec-row', title: T2('Edit any phase', 'Edit mana-mana fasa'),
+      body: T2('Open a record and tap <b>Edit</b> on Arrival, Prediction or Departure. Edit remarks are required. Results are recalculated.',
+               'Buka rekod dan tekan <b>Edit</b> pada Ketibaan, Ramalan atau Berlepas. Catatan edit wajib diisi. Keputusan dikira semula.') },
+    { sel: '.rec-row', title: T2('Audit trail', 'Audit trail'),
+      body: T2('Every edit keeps the old value, new value, employee ID, time and remarks. The score stays with the original team.',
+               'Setiap edit menyimpan nilai lama, nilai baharu, ID pekerja, masa dan catatan. Skor kekal pada pasukan asal.') },
+    { sel: '#r-archive', title: T2('Remove and restore', 'Buang dan pulihkan'),
+      body: T2('<b>Remove</b> moves a record to the Archive and needs remarks. Nothing is deleted. Open the Archive to restore it.',
+               '<b>Remove</b> memindahkan rekod ke Arkib dan memerlukan catatan. Tiada data dipadam. Buka Arkib untuk memulihkannya.') }
   ],
   dashboard: [
     { sel: '.dash-tools', title: T2('Choose the period', 'Pilih tempoh'),
       body: T2('Filter by month or workweek. <b>Export CSV</b> downloads every completed record for that period.',
                'Tapis mengikut bulan atau minggu kerja. <b>Export CSV</b> memuat turun semua rekod lengkap bagi tempoh itu.') },
+    { sel: '#f-team', title: T2('Filter by team', 'Tapis mengikut pasukan'),
+      body: T2('Choose a team to see only its scores and entries.', 'Pilih pasukan untuk melihat skor dan entri pasukan itu sahaja.') },
+    { sel: '#team-card', title: T2('Which team gets the score', 'Pasukan mana mendapat skor'),
+      body: T2('Quick Start: arrival team. SRT: prediction team. Quick Sail and Total Idle: departure team.',
+               'Quick Start: pasukan ketibaan. SRT: pasukan ramalan. Quick Sail dan Total Idle: pasukan berlepas.') },
     { sel: '.donuts', title: T2('Scores against target', 'Skor berbanding sasaran'),
       body: T2('Each ring shows the % GOOD; the target is 80%. Abnormal Quick Starts are left out of the Quick Start and Total Idle scores.',
                'Setiap cincin menunjukkan % GOOD; sasaran 80%. Quick Start ABNORMAL tidak dikira dalam skor Quick Start dan Total Idle.') },
@@ -2299,9 +2807,10 @@ function placeTour() {
   if (window.jQuery && window.kendo && window.sb) {
     loadQCDatabase().then(() => {
       const restored = S.operator && loadDrafts();
+      if (S.operator && !restored && !store.get(tourSeenKey())) S.view = 'home';
       renderRoot();
       if (restored) toast('Unsaved entries restored from this device', 'info');
-      if (S.operator) loadRecords().then(() => refreshCurrentLists());
+      if (S.operator) loadRecords().then(() => { refreshCurrentLists(); maybeStartTour(); });
     });
   } else if ((tries || 0) > 100) {
     document.getElementById('root').innerHTML = '<div class="boot"><div class="boot-text">Could not load app libraries. Check your connection and reload.</div></div>';
