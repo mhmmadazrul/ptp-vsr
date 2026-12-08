@@ -780,3 +780,151 @@ input::placeholder, textarea::placeholder { text-transform: none; }
   #team-card .card-t { flex-wrap: wrap; } #team-card .card-hint { margin-left: 26px; width: 100%; }
 }
 @media (max-width: 640px) { .ep .fld-top { flex-wrap: wrap; gap: 0 6px; } .ep .dchip { padding-inline: 4px; } .ep .dchip > .ti { display: none; } }
+
+/* ══ Phone layout: more room, same structure ══════════════════════════════
+   One place for phone spacing and type sizes. Keep last so it wins. */
+.tab-s { display: none; }
+@media (max-width: 760px) {
+  body { font-size: 15px; }
+  .view { padding: 16px 16px 12px; }
+
+  /* Header: the full name on two short lines instead of being cut off */
+  .appbar-inner { padding: 10px 16px; padding-top: max(10px, env(safe-area-inset-top)); gap: 10px; }
+  .brand-t { white-space: normal; font-size: 14.5px; line-height: 1.2; max-width: 7.6em; }
+  .appbar-actions { gap: 8px; }
+  .icon-btn, .op-chip { height: 40px; }
+  .icon-btn { width: 40px; }
+
+  /* Bottom bar: short labels so nothing is cut off */
+  .tabs { padding: 6px 4px calc(6px + env(safe-area-inset-bottom)); }
+  .tab { padding: 7px 0; font-size: 11px; letter-spacing: -.01em; gap: 3px; min-height: 52px; }
+  .tab-l { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .tab-s { display: block; }
+
+  /* Cards and gaps */
+  .card { padding: 18px 16px; }
+  .view > .card, .view > .summary, .view > .donuts, .view > .charts2, .view > .sel-strip { margin-bottom: 16px; }
+  .layout, .col-main, .col-side, .lockset { gap: 16px; }
+  .card-t { flex-wrap: wrap; gap: 4px 8px; font-size: 16px; margin-bottom: 16px; }
+  .card-t > .ti { font-size: 20px; }
+  .card-hint, #team-card .card-hint { flex-basis: 100%; width: auto; margin-left: 28px; font-size: 13px; }
+  .stepper { margin-bottom: 18px; }
+  .table-wrap { margin: 0 -16px -18px; }
+
+  /* Forms */
+  .grid { gap: 12px 14px; }
+  .fld { gap: 8px; }
+  .fld-label { font-size: 14px; }
+  .fld-msg { font-size: 13px; }
+  .dchip { font-size: 13px; min-height: 32px; padding: 4px 8px; }
+  .time-row { gap: 10px; }
+  .now-btn { min-height: 48px; padding: 0 14px; font-size: 14px; }
+  .time-row .k-timepicker, .view .k-input-lg, .view .k-picker-lg { min-height: 48px; }
+  .rule { font-size: 13.5px; padding: 12px 14px; }
+  .res-empty, .res-ready { font-size: 14px; }
+  .res-target, .draft-note, .ref-hint { font-size: 13px; }
+  .ref-ok, .dup-b { font-size: 14px; }
+  .dup { padding: 14px; gap: 10px; }
+  .dup-t { font-size: 15px; }
+  .dup button { min-height: 48px; }
+
+  /* Prediction / Departure: vessel list and selected vessel */
+  .queue { gap: 12px; grid-template-columns: 1fr; }
+  .q-item { padding: 16px 14px; }
+  .q-name { font-size: 15.5px; white-space: normal; overflow-wrap: anywhere; }
+  .q-ref { font-size: 13px; } .q-meta { font-size: 13px; margin-top: 6px; }
+  .sel-strip { padding: 16px; gap: 14px; }
+  .sel-v { padding-right: 0; width: 100%; }
+  .sel-strip .link-btn { position: static; width: 100%; min-height: 44px; justify-content: center; font-size: 14px; }
+  .sel-v b { font-size: 17px; line-height: 1.3; } .sel-v span { font-size: 13px; }
+  .sel-kpis { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 16px; }
+  .sel-kpis span { font-size: 11.5px; } .sel-kpis b { font-size: 18px; }
+
+  /* Home: one vessel per row, wide ship, all its details */
+  .home-head { margin-bottom: 14px; }
+  .home-head h1 { font-size: 22px; } .home-head span { font-size: 14px; }
+  .home-tiles { gap: 10px; margin-bottom: 16px; }
+  .htile { padding: 12px; align-items: flex-start; }
+  .htile b { font-size: 24px; } .htile div span { font-size: 13px; }
+  .home-grid { grid-template-columns: 1fr; gap: 16px; margin-bottom: 16px; }
+  .ship { aspect-ratio: 360 / 124; }
+  .hv-b { padding: 14px 16px 16px; gap: 12px; }
+  .hv-n b { font-size: 17px; } .hv-n em { font-size: 13.5px; }
+  .hv-top { flex-direction: row; flex-wrap: wrap; gap: 8px; }
+  .hv-n { flex: 1 1 130px; }
+  .hv-top .pill { order: 0; padding: 5px 10px; font-size: 12.5px; }
+  .hv-top .pill.h-late { background: #FCEBEB; } .hv-top .pill.h-pred { background: #FFF4E0; } .hv-top .pill.h-arr { background: #EEF2FF; }
+  .hv-time { gap: 4px 10px; } .hv-time b { font-size: 21px; } .hv-time span { font-size: 14.5px; }
+  .hv-x { display: flex; }
+  .home-stale { padding: 16px; font-size: 14.5px; gap: 12px; align-items: flex-start; }
+  .home-stale button { width: 100%; min-height: 48px; }
+
+  /* Records */
+  .toolbar-card { padding: 14px; }
+  .rec-tools { gap: 12px; } .rec-search { flex-basis: 100%; }
+  .rec-tools > div:last-child { width: 100%; }
+  .rec-tools .k-button-group { width: 100%; display: grid; grid-template-columns: .85fr 1.1fr 1.1fr 1fr; }
+  .rec-tools .k-button-group .k-button { min-width: 0; min-height: 46px; padding: 4px 0; font-size: 13.5px; font-weight: 600; }
+  .rec-tools .fc { min-width: 0; margin-left: 2px; padding: 0 5px; }
+  .rec-tools2 { margin-top: 12px; }
+  .seg button { min-height: 44px; font-size: 14px; }
+  .dash-team .seg button, .rec-tools2 .seg button { flex: 1 1 0; min-width: 0; }
+  .dash-team .seg button:last-child, .rec-tools2 .seg button:last-child { flex: 1.7 1 0; }
+  .arch-link { font-size: 15px; }
+  .grp-note { font-size: 14px; margin-bottom: 12px; }
+  .card.grp { padding: 0; margin-bottom: 18px; } .grp-h { padding: 13px 16px; font-size: 15.5px; } .grp-h span { font-size: 14px; }
+  .list-card:not(.grp) { padding: 4px; }
+  .rec-row, .grp .rec-row { padding: 16px; row-gap: 10px; }
+  .rec-name { font-size: 16px; } .rec-ref { font-size: 13.5px; } .rec-meta { font-size: 13px; margin-top: 4px; }
+  .rec-chips { margin-top: 10px; gap: 8px; } .mchip { font-size: 12.5px; padding: 3px 9px; } .mchip em { font-size: 12px; }
+  .rec-main .ptrack { margin-top: 12px; } .ptrack { font-size: 13px; }
+  .rec-side { gap: 8px; } .pill { font-size: 12.5px; padding: 4px 10px; }
+  .grp-more { min-height: 50px; font-size: 14.5px; }
+  .ar-by { font-size: 14px; margin-top: 12px; } .ar-t b { font-size: 16px; } .ar-t span:not(.pill) { font-size: 13.5px; }
+  .ar-act { margin-top: 14px; } .btn2 { min-height: 48px; }
+
+  /* Dashboard */
+  .dash-tools { gap: 14px; } .dash-tools .fld-label { font-size: 13px; white-space: nowrap; letter-spacing: -.01em; }
+  .dash-act .k-button { min-height: 48px; font-size: 15px; }
+  .summary { gap: 12px; } .summary > div { padding: 14px; gap: 2px; }
+  .summary span { font-size: 12px; } .summary b { font-size: 24px; }
+  .abn-note { align-items: flex-start; font-size: 14px; margin-bottom: 16px; }
+  .donuts { gap: 12px; } .donut-card { padding: 16px 12px; }
+  .dc-t { font-size: 15px; } .dc-center span, .dc-stats span { font-size: 11.5px; }
+  .tb-grid { gap: 28px; } .tb { gap: 14px; } .tb h3 { font-size: 15.5px; } .tb h3 span { font-size: 13px; }
+  .tb-row { display: grid; grid-template-columns: 24px minmax(0, 1fr) 46px; gap: 5px 12px; }
+  .tb-row > b { width: auto; font-size: 15.5px; }
+  .tb-row > span:last-child { grid-column: 2 / -1; width: auto; font-size: 13px; }
+  .ent-table .k-table-th, .ent-table .k-table-td { padding: 12px 4px; }
+  .ent-table .k-table-td { font-size: 14px; }
+
+  /* Popups: full-width sheet from the bottom, large buttons */
+  .k-dialog { position: fixed !important; top: auto !important; bottom: 0 !important; left: 0 !important; transform: none !important; margin: 0 !important; width: 100vw !important; max-width: 100vw; border-radius: 18px 18px 0 0 !important; }
+  .k-dialog-titlebar { padding: 14px 16px; font-size: 17px; }
+  .k-dialog .k-dialog-actions { display: flex; gap: 10px; padding: 12px 16px calc(12px + env(safe-area-inset-bottom)); }
+  .k-dialog .k-dialog-actions .k-button { flex: 1 1 auto; min-height: 50px; font-size: 15px; white-space: normal; }
+  .dlg-kv { padding: 11px 0; }
+  .d-name { font-size: 19px; line-height: 1.25; } .d-sub { font-size: 13.5px; margin-top: 2px; }
+  .d-sec { padding: 14px; } .d-sec-t { font-size: 15px; margin-bottom: 8px; } .d-sec-t em { font-size: 13px; }
+  .d-row { font-size: 14px; padding: 9px 0; } .d-row b { font-size: 13.5px; }
+  .d-rem { font-size: 14px; padding: 10px 12px; margin-top: 10px; }
+  .cf-note, .cf-warn, .audit-note { font-size: 13.5px; padding: 12px 14px; }
+  .ep { gap: 16px; }
+  .ep .grid { gap: 14px; }
+  .ep .grid.g2:not(.ep-wl) { grid-template-columns: 1fr; }
+  .ep .grid.ep-wl { grid-template-columns: 1fr 1fr; }
+  .ep .fld-label { font-size: 14px; }
+  .ep .dchip > .ti:first-child { display: inline-block; }
+  .ep .k-input, .ep .k-picker { min-height: 48px; }
+  .ep .why { padding-top: 16px; }
+  .gate { font-size: 14px; padding-block: 10px 14px; bottom: -20px; margin-bottom: -20px; }
+  .diff { font-size: 13.5px; }
+  .diff.k-table-md .k-table-td, .diff.k-table-md .k-table-th { padding: 10px 8px; }
+  .ae-h { font-size: 14.5px; } .ae-h span { font-size: 13px; }
+  .tc-b { font-size: 15px; } .tc-btn { min-height: 48px; } .tc-lang button { padding: 8px 12px; font-size: 13px; }
+}
+@media (max-width: 400px) {
+  .ptrack { gap: 4px; } .ptrack > i { width: 6px; }
+  .rec-chips { gap: 5px; } .rec-chips .mchip { font-size: 12px; padding: 3px 6px; gap: 3px; }
+  .tab { font-size: 10.5px; letter-spacing: -.02em; }
+}

@@ -32,8 +32,8 @@ const PHASES = {
 const VIEWS = [
   { id: 'home',       label: 'Home',       icon: 'ti-home' },
   { id: 'arrival',    label: 'Arrival',    icon: 'ti-anchor' },
-  { id: 'prediction', label: 'Prediction', icon: 'ti-calculator' },
-  { id: 'departure',  label: 'Departure',  icon: 'ti-sailboat' },
+  { id: 'prediction', label: 'Prediction', short: 'Predict', icon: 'ti-calculator' },
+  { id: 'departure',  label: 'Departure',  short: 'Depart', icon: 'ti-sailboat' },
   { id: 'records',    label: 'Records',    icon: 'ti-list-details' },
   { id: 'dashboard',  label: 'Dashboard',  icon: 'ti-chart-donut-3' }
 ];
@@ -696,7 +696,7 @@ function renderRoot() {
     </div>
     <nav class="tabs" role="tablist">
       ${VIEWS.map(v => `<button role="tab" class="tab" data-view="${v.id}" aria-selected="${S.view === v.id}">
-          <i class="ti ${v.icon}"></i><span class="tab-l">${v.label}</span><span class="tab-n" data-count="${v.id}"></span>
+          <i class="ti ${v.icon}"></i><span class="tab-l">${v.label}</span><span class="tab-s" aria-hidden="true">${v.short || v.label}</span><span class="tab-n" data-count="${v.id}"></span>
         </button>`).join('')}
     </nav>
   </header>
@@ -876,7 +876,7 @@ function shipSVG(st) {
   const pal = ['#7F99B2', '#B9C6D3', '#94ABC0', '#D3DBE3', '#6A859F'];
   let box = '';
   cols.forEach((h, i) => { for (let j = 0; j < h; j++) box += `<rect x="${98 + i * 25}" y="${83 - 11 * (j + 1)}" width="24" height="10" rx="1" fill="${pal[(i * 2 + j * 3) % 5]}"/>`; });
-  return `<svg class="ship ${st}" aria-hidden="true" viewBox="0 0 360 150"><rect width="360" height="150" fill="#EDF4FA"/>
+  return `<svg class="ship ${st}" aria-hidden="true" viewBox="0 0 360 150" preserveAspectRatio="xMidYMax slice"><rect width="360" height="150" fill="#EDF4FA"/>
     <path d="M214 108V22M250 108V22M150 26H300M232 6L150 26M232 6L300 26M232 6V26M214 62H250" stroke="#BCCBD9" stroke-width="4" fill="none"/>
     <rect y="100" width="360" height="14" fill="#AEB8C4"/><rect y="112" width="360" height="38" fill="#A9CBE4"/>${box}
     <rect class="hull" x="34" y="50" width="14" height="33"/><path d="M54 83V34h34v49z" fill="#fff" stroke="#8C9BAB" stroke-width="1.5"/><path d="M50 34h42v8H50z" fill="#33475B"/>
@@ -2387,7 +2387,7 @@ function renderDashboard(v) {
       .map(([l, n]) => `<div><span>${l}</span><b>${n}</b></div>`).join('')}
     <div><span>Avg total idle</span><b>${M.idle.avg != null ? M.idle.avg + '<small>min</small>' : '—'}</b></div>
   </div>
-  ${M.abnormal ? `<div class="abn-note"><i class="ti ti-alert-octagon"></i><b>${M.abnormal}</b> abnormal Quick Start${M.abnormal > 1 ? 's' : ''} (First Lift before RTW) excluded from the Quick Start and Total Idle scores.</div>` : ''}
+  ${M.abnormal ? `<div class="abn-note"><i class="ti ti-alert-octagon"></i><span><b>${M.abnormal}</b> abnormal Quick Start${M.abnormal > 1 ? 's' : ''} (First Lift before RTW) excluded from the Quick Start and Total Idle scores.</span></div>` : ''}
 
   <div class="donuts">
     ${donutCard('ch-srt', 'SRT compliance', M.srt, 'Last lift within SRT −15 → SRT', null, true)}
